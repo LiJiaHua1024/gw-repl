@@ -5,15 +5,25 @@ import importlib.util
 import json
 import os
 import shutil
-import sys
 import time
 from pathlib import Path
 
 from gw_repl import __version__
 from gw_repl.config import detect_real_python, load_config, resolve_root, write_default_config
 from gw_repl.skill_gen import write_skill_file
+from gw_repl.supervisor import ReplSupervisor
 from gw_repl.wait import wait_for_task
 from gw_repl.worker import ReplWorker
+
+
+def _send_control(root: Path, command: str) -> int:
+    ctrl_path = root / "control.json"
+    ctrl_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ctrl_path.with_name("control.json.tmp")
+    tmp.write_text(json.dumps({"command": command, "ts": time.time()}, indent=2), encoding="utf-8")
+    os.replace(tmp, ctrl_path)
+    print(f"Sent '{command}' signal to {ctrl_path}")
+    return 0
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -31,19 +41,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_start(args: argparse.Namespace) -> int:
     cfg = load_config(cli_root=args.root, cli_python=args.python)
-    worker = ReplWorker(cfg)
-    worker.run_forever(once=args.once)
-    return 0
-
-
-def _cmd_stop(args: argparse.Namespace) -> int:
-    root = resolve_root(args.root)
-    ctrl_path = root / "control.json"
-    ctrl_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ctrl_path.with_name("control.json.tmp")
-    tmp.write_text(json.dumps({"command": "stop", "ts": time.time()}, indent=2), encoding="utf-8")
-    os.replace(tmp, ctrl_path)
-    print(f"Sent stop signal to {ctrl_path}")
+    if args.in_process:
+        ReplWorker(cfg).run_forever(once=args.once)
+    else:
+        ReplSupervisor(cfg).run_forever(once=args.once)
     return 0
 
 
@@ -99,10 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--python", default=None, help="Default Python executable for kernel")
     p_init.set_defaults(func=_cmd_init)
 
-    p_start = sub.add_parser("start", help="Start gw-repl worker in console mode")
+    p_start = sub.add_parser("start", help="Start gw-repl supervisor in console mode")
     p_start.add_argument("--root", default=None, help="Workspace root directory")
     p_start.add_argument("--python", default=None, help="Python executable for kernel")
     p_start.add_argument("--once", action="store_true", help="Process at most one task and exit")
+    p_start.add_argument("--in-process", action="store_true", help="Run legacy single-process worker")
     p_start.set_defaults(func=_cmd_start)
 
     p_wait = sub.add_parser("wait", help="Wait synchronously for a task result")
@@ -114,9 +116,16 @@ def build_parser() -> argparse.ArgumentParser:
         func=lambda a: wait_for_task(a.task_id, resolve_root(a.root), timeout=a.timeout, poll=a.poll)
     )
 
-    p_stop = sub.add_parser("stop", help="Send graceful stop signal to running worker")
-    p_stop.add_argument("--root", default=None, help="Workspace root directory")
-    p_stop.set_defaults(func=_cmd_stop)
+    for cmd_name, help_text in (
+        ("stop", "Send graceful stop signal to running supervisor"),
+        ("pause", "Pause inbox processing without stopping supervisor"),
+        ("resume", "Resume inbox processing"),
+        ("restart-kernel", "Restart the isolated Python kernel subprocess"),
+    ):
+        p = sub.add_parser(cmd_name, help=help_text)
+        p.add_argument("--root", default=None, help="Workspace root directory")
+        signal_name = cmd_name.replace("-", "_")
+        p.set_defaults(func=lambda a, sig=signal_name: _send_control(resolve_root(a.root), sig))
 
     p_status = sub.add_parser("status", help="Show current state.json snapshot")
     p_status.add_argument("--root", default=None, help="Workspace root directory")
