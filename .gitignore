@@ -1,4 +1,4 @@
-# Runtime queues, local config & logs
+# Runtime queues, local config, generated skill & logs
 inbox/
 running/
 outbox/
@@ -7,6 +7,7 @@ logs/
 state.json
 control.json
 config.toml
+skills/gw-repl/SKILL.md
 
 # Python build & caches
 __pycache__/
