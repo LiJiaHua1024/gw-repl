@@ -1,4 +1,4 @@
-# Runtime queues & logs
+# Runtime queues, local config & logs
 inbox/
 running/
 outbox/
@@ -6,6 +6,7 @@ done/
 logs/
 state.json
 control.json
+config.toml
 
 # Python build & caches
 __pycache__/

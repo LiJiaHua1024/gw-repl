@@ -12,6 +12,7 @@ from gw_repl import __version__
 from gw_repl.config import detect_real_python, load_config, resolve_root, write_default_config
 from gw_repl.skill_gen import write_skill_file
 from gw_repl.supervisor import ReplSupervisor
+from gw_repl.tray import run_tray
 from gw_repl.wait import wait_for_task
 from gw_repl.worker import ReplWorker
 
@@ -46,6 +47,10 @@ def _cmd_start(args: argparse.Namespace) -> int:
     else:
         ReplSupervisor(cfg).run_forever(once=args.once)
     return 0
+
+
+def _cmd_tray(args: argparse.Namespace) -> int:
+    return run_tray(root=args.root, python_exe=args.python)
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -106,6 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--once", action="store_true", help="Process at most one task and exit")
     p_start.add_argument("--in-process", action="store_true", help="Run legacy single-process worker")
     p_start.set_defaults(func=_cmd_start)
+
+    p_tray = sub.add_parser("tray", help="Start gw-repl supervisor in the system tray")
+    p_tray.add_argument("--root", default=None, help="Workspace root directory")
+    p_tray.add_argument("--python", default=None, help="Python executable for kernel")
+    p_tray.set_defaults(func=_cmd_tray)
 
     p_wait = sub.add_parser("wait", help="Wait synchronously for a task result")
     p_wait.add_argument("task_id", help="Task ID (filename without .py)")
