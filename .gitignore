@@ -1,0 +1,26 @@
+# Runtime queues & logs
+inbox/
+running/
+outbox/
+done/
+logs/
+state.json
+control.json
+
+# Python build & caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+.venv/
+venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
