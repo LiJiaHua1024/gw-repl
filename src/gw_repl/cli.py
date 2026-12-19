@@ -10,6 +10,7 @@ from pathlib import Path
 
 from gw_repl import __version__
 from gw_repl.config import detect_real_python, load_config, resolve_root, write_default_config
+from gw_repl.log_viewer import launch_log_viewer
 from gw_repl.skill_gen import write_skill_file
 from gw_repl.supervisor import ReplSupervisor
 from gw_repl.tray import run_tray
@@ -51,6 +52,10 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
 def _cmd_tray(args: argparse.Namespace) -> int:
     return run_tray(root=args.root, python_exe=args.python)
+
+
+def _cmd_logs(args: argparse.Namespace) -> int:
+    return launch_log_viewer(resolve_root(args.root))
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -116,6 +121,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tray.add_argument("--root", default=None, help="Workspace root directory")
     p_tray.add_argument("--python", default=None, help="Python executable for kernel")
     p_tray.set_defaults(func=_cmd_tray)
+
+    p_logs = sub.add_parser("logs", help="Open the built-in live log viewer window")
+    p_logs.add_argument("--root", default=None, help="Workspace root directory")
+    p_logs.set_defaults(func=_cmd_logs)
 
     p_wait = sub.add_parser("wait", help="Wait synchronously for a task result")
     p_wait.add_argument("task_id", help="Task ID (filename without .py)")

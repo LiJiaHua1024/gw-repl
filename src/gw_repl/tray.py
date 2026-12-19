@@ -27,7 +27,6 @@ def render_tray_icon(status: str = "idle", size: int = 64) -> Any:
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Outer dark rounded square background
     pad = 4
     draw.rounded_rectangle(
         [pad, pad, size - pad, size - pad],
@@ -36,17 +35,22 @@ def render_tray_icon(status: str = "idle", size: int = 64) -> Any:
         outline=(63, 63, 70, 255),
         width=2,
     )
-    # Inner status dot + prompt chevron ">_"
     dot_r = 9
     dot_cx, dot_cy = size - 17, 17
     draw.ellipse(
         [dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r],
         fill=(*color, 255),
     )
-    # Minimal ">_" glyph
     draw.line([(16, 26), (27, 35), (16, 44)], fill=(244, 244, 245, 255), width=4, joint="curve")
     draw.line([(31, 44), (46, 44)], fill=(*color, 255), width=4)
     return img
+
+
+def compute_tray_signature(snapshot: dict[str, Any]) -> tuple[str, str | None, int]:
+    status = str(snapshot.get("status", "idle"))
+    task = snapshot.get("current_task")
+    active_jobs = sum(1 for j in snapshot.get("jobs", []) if j.get("status") == "running")
+    return (status, str(task) if task else None, active_jobs)
 
 
 def _open_path(path: Path) -> None:
@@ -57,6 +61,28 @@ def _open_path(path: Path) -> None:
         subprocess.Popen(["open", str(path)])
     else:
         subprocess.Popen(["xdg-open", str(path)])
+
+
+def _open_log_viewer_process(root_dir: Path, python_exe: str) -> None:
+    """Spawn the tkinter live log viewer in a separate windowless process."""
+    env = os.environ.copy()
+    src_dir = str(Path(__file__).resolve().parent.parent)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+
+    exe = python_exe
+    if sys.platform == "win32" and exe.lower().endswith("python.exe"):
+        candidate = exe[:-10] + "pythonw.exe"
+        if Path(candidate).exists():
+            exe = candidate
+
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    subprocess.Popen(
+        [exe, "-m", "gw_repl.log_viewer", "--root", str(root_dir)],
+        cwd=str(root_dir),
+        env=env,
+        creationflags=creationflags,
+    )
 
 
 def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> int:
@@ -72,30 +98,34 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
         return 1
 
     cfg = load_config(cli_root=root, cli_python=python_exe)
-    icon_ref: dict[str, Any] = {"icon": None, "last_status": "idle"}
+    icon_cache = {s: render_tray_icon(s) for s in STATUS_COLORS}
+    icon_ref: dict[str, Any] = {"icon": None, "last_sig": None, "last_status": "idle"}
 
     def _on_state_change(snapshot: dict[str, Any]) -> None:
         ic = icon_ref.get("icon")
         if ic is None:
             return
-        status = str(snapshot.get("status", "idle"))
-        active_jobs = sum(1 for j in snapshot.get("jobs", []) if j.get("status") == "running")
-        task = snapshot.get("current_task")
+        sig = compute_tray_signature(snapshot)
+        # Skip Win32 Shell_NotifyIcon updates on unchanged heartbeats, and NEVER call
+        # ic.update_menu() from this background thread (doing so freezes open Win32 popup menus).
+        if sig == icon_ref["last_sig"]:
+            return
+        icon_ref["last_sig"] = sig
+        status, task, active_jobs = sig
         title = f"gw-repl [{status}]"
         if task:
             title += f" - {task}"
         title += f" | jobs: {active_jobs}"
-        ic.title = title[:120]
+        try:
+            ic.title = title[:120]
+        except Exception:
+            pass
         if status != icon_ref["last_status"]:
             icon_ref["last_status"] = status
             try:
-                ic.icon = render_tray_icon(status)
+                ic.icon = icon_cache.get(status, icon_cache["idle"])
             except Exception:
                 pass
-        try:
-            ic.update_menu()
-        except Exception:
-            pass
 
     supervisor = ReplSupervisor(cfg, on_state_change=_on_state_change)
     sup_thread = threading.Thread(target=supervisor.run_forever, daemon=True)
@@ -110,18 +140,21 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
     def _pause_label(_item: Any) -> str:
         return "Resume Queue" if supervisor.paused else "Pause Queue"
 
-    def _toggle_pause(ic: Any, _item: Any) -> None:
+    def _toggle_pause(_ic: Any, _item: Any) -> None:
         supervisor.toggle_pause()
-        ic.update_menu()
 
     def _restart_kernel(_ic: Any, _item: Any) -> None:
         supervisor.request_restart_kernel()
+
+    def _view_logs(_ic: Any, _item: Any) -> None:
+        _open_log_viewer_process(cfg.root_dir, cfg.python_exe)
 
     def _quit(ic: Any, _item: Any) -> None:
         supervisor.request_stop()
         ic.stop()
 
     menu = pystray.Menu(
+        pystray.MenuItem("View Live Logs", _view_logs, default=True),
         pystray.MenuItem(_status_label, None, enabled=False),
         pystray.MenuItem(f"Root: {cfg.root_dir}", None, enabled=False),
         pystray.Menu.SEPARATOR,
@@ -136,7 +169,7 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
 
     icon = pystray.Icon(
         "gw-repl",
-        render_tray_icon("idle"),
+        icon_cache["idle"],
         f"gw-repl [idle] | {cfg.root_dir}",
         menu,
     )

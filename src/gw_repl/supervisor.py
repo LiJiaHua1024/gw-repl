@@ -61,7 +61,6 @@ class KernelClient:
         self.jobs: list[dict[str, Any]] = []
 
     def _package_parent_dir(self) -> str:
-        # .../src/gw_repl/supervisor.py -> .../src
         return str(Path(__file__).resolve().parent.parent)
 
     def start(self) -> None:
@@ -192,6 +191,7 @@ class ReplSupervisor:
         self.config.ensure_dirs()
         self.on_state_change = on_state_change
         self.kernel = KernelClient(self.config)
+        self.log_path = self.config.logs_dir / "supervisor.log"
         self.started_at = _now_iso()
         self.current_task: str | None = None
         self.paused = False
@@ -201,17 +201,33 @@ class ReplSupervisor:
         self._last_heartbeat = 0.0
         self._last_state: dict[str, Any] = {}
 
+    def _log(self, msg: str) -> None:
+        line = f"[{_now_iso()}] {msg}"
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+
     def pause(self) -> None:
         self.paused = True
+        self._log("Queue paused.")
         self.write_state(force=True)
 
     def resume(self) -> None:
         self.paused = False
+        self._log("Queue resumed.")
         self.write_state(force=True)
 
     def toggle_pause(self) -> bool:
-        self.paused = not self.paused
-        self.write_state(force=True)
+        if self.paused:
+            self.resume()
+        else:
+            self.pause()
         return self.paused
 
     def request_restart_kernel(self) -> None:
@@ -334,7 +350,7 @@ class ReplSupervisor:
                 + "\n",
             )
             self.write_state(force=True)
-            print(f"[{_now_iso()}] RUN  {task_id}", flush=True)
+            self._log(f"RUN  {task_id}")
 
             t0 = time.perf_counter()
             status_override: str | None = None
@@ -431,17 +447,16 @@ class ReplSupervisor:
                     pass
 
             tag = status_override or ("OK" if outcome.ok else "ERR")
-            print(f"[{_now_iso()}] {tag:<4} {task_id} ({outcome.elapsed_sec:.2f}s)", flush=True)
+            self._log(f"{tag:<4} {task_id} ({outcome.elapsed_sec:.2f}s)")
             self.current_task = None
             self.write_state(force=True)
             return True
         return False
 
     def run_forever(self, once: bool = False) -> None:
-        print(f"[{_now_iso()}] gw-repl supervisor started (pid={os.getpid()})", flush=True)
-        print(f"  root     : {self.config.root_dir}", flush=True)
-        print(f"  python   : {self.kernel.python_exe}", flush=True)
-        print(f"  sentinel : {self.config.sentinel}", flush=True)
+        self._log(
+            f"gw-repl supervisor started (pid={os.getpid()}, root={self.config.root_dir}, python={self.kernel.python_exe})"
+        )
         self.kernel.start()
         self.write_state(force=True)
         try:
@@ -449,7 +464,7 @@ class ReplSupervisor:
                 self._check_control_file()
                 if self._restart_requested.is_set():
                     self._restart_requested.clear()
-                    print(f"[{_now_iso()}] Restarting isolated kernel subprocess...", flush=True)
+                    self._log("Restarting isolated kernel subprocess...")
                     self.kernel.start()
                     self.write_state(force=True)
 
@@ -460,7 +475,8 @@ class ReplSupervisor:
                     self.write_state(force=False)
                     time.sleep(self.config.poll_interval_sec)
         except KeyboardInterrupt:
-            print(f"\n[{_now_iso()}] gw-repl supervisor stopped.", flush=True)
+            self._log("gw-repl supervisor interrupted.")
         finally:
             self.kernel.stop(kill_jobs=True)
+            self._log("gw-repl supervisor stopped.")
             self.write_state(force=True, status_override="stopped")
