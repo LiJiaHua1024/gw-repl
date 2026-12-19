@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gw-repl"
+version = "0.2.0"
+description = "Persistent local Python REPL runtime and background job orchestrator driven by an atomic file queue."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+tray = ["pystray>=0.19.5", "Pillow>=10.0.0"]
+pty = ["pywinpty>=2.0.13; sys_platform == 'win32'"]
+all = [
+    "pystray>=0.19.5",
+    "Pillow>=10.0.0",
+    "pywinpty>=2.0.13; sys_platform == 'win32'",
+]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+gw-repl = "gw_repl.cli:main"
+
+[project.gui-scripts]
+gw-repl-tray = "gw_repl.tray:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

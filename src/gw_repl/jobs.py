@@ -225,3 +225,10 @@ class JobManager:
 
         status, rc = rec.poll_status()
         return {"id": job_id, "status": status, "exit_code": rc, "killed": True}
+
+    def kill_all(self) -> None:
+        for job_id in list(self._jobs.keys()):
+            try:
+                self.kill(job_id)
+            except Exception:
+                pass

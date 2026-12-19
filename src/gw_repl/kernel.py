@@ -10,11 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from jobs import JobManager
+from gw_repl.jobs import JobManager
 
-MAX_INLINE_OUTPUT_CHARS = 24_000
-HEAD_KEEP_CHARS = 10_000
-TAIL_KEEP_CHARS = 10_000
+DEFAULT_MAX_INLINE_OUTPUT_CHARS = 24_000
 
 
 @dataclass
@@ -30,10 +28,15 @@ class ExecOutcome:
 
 
 class ReplKernel:
-    def __init__(self, root_dir: Path) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        max_inline_output_chars: int = DEFAULT_MAX_INLINE_OUTPUT_CHARS,
+    ) -> None:
         self.root_dir = root_dir
         self.logs_dir = root_dir / "logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.max_inline_output_chars = max_inline_output_chars
         self.job_manager = JobManager(root_dir)
         self.namespace: dict[str, Any] = {}
         self._builtin_keys: set[str] = set()
@@ -56,6 +59,8 @@ class ReplKernel:
                 "cwd": os.getcwd,
             }
         )
+        if hasattr(self.job_manager, "send"):
+            self.namespace["send"] = self.job_manager.send
         self._builtin_keys = set(self.namespace.keys())
         return "REPL namespace reset (background jobs kept)."
 
@@ -110,8 +115,11 @@ class ReplKernel:
 
         truncated = False
         full_log_path: str | None = None
+        limit = self.max_inline_output_chars
+        head_keep = max(1000, int(limit * 0.42))
+        tail_keep = max(1000, int(limit * 0.42))
         total_len = len(stdout_text) + len(stderr_text) + len(result_repr or "")
-        if total_len > MAX_INLINE_OUTPUT_CHARS:
+        if total_len > limit:
             truncated = True
             full_path = self.logs_dir / f"{task_id}.full.log"
             full_payload = [
@@ -126,23 +134,23 @@ class ReplKernel:
             full_path.write_text("\n".join(full_payload), encoding="utf-8")
             full_log_path = str(full_path)
 
-            if len(stdout_text) > MAX_INLINE_OUTPUT_CHARS:
+            if len(stdout_text) > limit:
                 stdout_text = (
-                    stdout_text[:HEAD_KEEP_CHARS]
-                    + f"\n... [TRUNCATED {len(stdout_text) - HEAD_KEEP_CHARS - TAIL_KEEP_CHARS} chars; full log: {full_log_path}] ...\n"
-                    + stdout_text[-TAIL_KEEP_CHARS:]
+                    stdout_text[:head_keep]
+                    + f"\n... [TRUNCATED {len(stdout_text) - head_keep - tail_keep} chars; full log: {full_log_path}] ...\n"
+                    + stdout_text[-tail_keep:]
                 )
-            if len(stderr_text) > MAX_INLINE_OUTPUT_CHARS:
+            if len(stderr_text) > limit:
                 stderr_text = (
-                    stderr_text[:HEAD_KEEP_CHARS]
-                    + f"\n... [TRUNCATED {len(stderr_text) - HEAD_KEEP_CHARS - TAIL_KEEP_CHARS} chars; full log: {full_log_path}] ...\n"
-                    + stderr_text[-TAIL_KEEP_CHARS:]
+                    stderr_text[:head_keep]
+                    + f"\n... [TRUNCATED {len(stderr_text) - head_keep - tail_keep} chars; full log: {full_log_path}] ...\n"
+                    + stderr_text[-tail_keep:]
                 )
-            if result_repr and len(result_repr) > MAX_INLINE_OUTPUT_CHARS:
+            if result_repr and len(result_repr) > limit:
                 result_repr = (
-                    result_repr[:HEAD_KEEP_CHARS]
+                    result_repr[:head_keep]
                     + f"\n... [TRUNCATED; full log: {full_log_path}] ...\n"
-                    + result_repr[-TAIL_KEEP_CHARS:]
+                    + result_repr[-tail_keep:]
                 )
 
         return ExecOutcome(
