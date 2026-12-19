@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -42,12 +43,29 @@ class JobRecord:
     cmd: str
     cwd: str
     log_path: Path
-    process: subprocess.Popen[bytes]
     started_at: str
     started_epoch: float
-    _log_handle: Any = field(repr=False)
+    is_pty: bool = False
+    process: subprocess.Popen[bytes] | None = None
+    pty_proc: Any = None
+    _log_handle: Any = field(default=None, repr=False)
+
+    @property
+    def pid(self) -> int | None:
+        if self.is_pty and self.pty_proc is not None:
+            return getattr(self.pty_proc, "pid", None)
+        if self.process is not None:
+            return self.process.pid
+        return None
 
     def poll_status(self) -> tuple[str, int | None]:
+        if self.is_pty and self.pty_proc is not None:
+            if self.pty_proc.isalive():
+                return "running", None
+            rc = getattr(self.pty_proc, "exitstatus", 0)
+            return ("done" if rc == 0 else "failed"), rc
+
+        assert self.process is not None
         rc = self.process.poll()
         if rc is None:
             return "running", None
@@ -64,7 +82,8 @@ class JobRecord:
         return {
             "id": self.job_id,
             "name": self.name,
-            "pid": self.process.pid,
+            "pid": self.pid,
+            "pty": self.is_pty,
             "status": status,
             "exit_code": rc,
             "cwd": self.cwd,
@@ -138,6 +157,7 @@ class JobManager:
         cwd: str | Path | None = None,
         env: dict[str, str] | None = None,
         shell: str = "powershell",
+        pty: bool = False,
     ) -> str:
         self._counter += 1
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)[:32] or "job"
@@ -150,6 +170,49 @@ class JobManager:
         if env:
             merged_env.update(env)
 
+        if pty:
+            if sys.platform != "win32":
+                raise RuntimeError("pty=True currently uses pywinpty on Windows.")
+            try:
+                from winpty import PtyProcess  # type: ignore[import-not-found]
+            except ModuleNotFoundError as exc:
+                raise RuntimeError(
+                    "pywinpty is required for pty=True on Windows. Install with: py -3 -m pip install pywinpty"
+                ) from exc
+
+            pty_proc = PtyProcess.spawn(cmd, cwd=work_dir, env=merged_env)
+            rec = JobRecord(
+                job_id=job_id,
+                name=name,
+                cmd=cmd,
+                cwd=work_dir,
+                log_path=log_path,
+                started_at=_now_iso(),
+                started_epoch=time.time(),
+                is_pty=True,
+                pty_proc=pty_proc,
+            )
+            self._jobs[job_id] = rec
+
+            def _pump_pty() -> None:
+                with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
+                    while True:
+                        try:
+                            chunk = pty_proc.read(4096)
+                        except EOFError:
+                            break
+                        except Exception:
+                            if not pty_proc.isalive():
+                                break
+                            time.sleep(0.05)
+                            continue
+                        if chunk:
+                            fh.write(chunk)
+                            fh.flush()
+
+            threading.Thread(target=_pump_pty, daemon=True).start()
+            return job_id
+
         if sys.platform == "win32" and shell == "powershell":
             popen_cmd: str | list[str] = [
                 "powershell",
@@ -160,16 +223,21 @@ class JobManager:
             ]
             use_shell = False
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+        elif shell == "none":
+            popen_cmd = cmd
+            use_shell = False
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
         else:
             popen_cmd = cmd
             use_shell = True
-            creationflags = 0
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
 
         log_handle = open(log_path, "wb")
         proc = subprocess.Popen(
             popen_cmd,
             cwd=work_dir,
             env=merged_env,
+            stdin=subprocess.PIPE,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             shell=use_shell,
@@ -184,9 +252,30 @@ class JobManager:
             process=proc,
             started_at=_now_iso(),
             started_epoch=time.time(),
+            is_pty=False,
             _log_handle=log_handle,
         )
         return job_id
+
+    def send(self, job_id: str, text: str) -> dict[str, Any]:
+        rec = self._jobs.get(job_id)
+        if rec is None:
+            raise KeyError(f"Unknown job_id: {job_id}")
+        status, rc = rec.poll_status()
+        if status != "running":
+            raise RuntimeError(f"Job {job_id} is not running (status={status}, exit_code={rc})")
+
+        if rec.is_pty and rec.pty_proc is not None:
+            rec.pty_proc.write(text)
+            return {"id": job_id, "sent_bytes": len(text.encode("utf-8")), "pty": True}
+
+        assert rec.process is not None
+        if rec.process.stdin is None:
+            raise RuntimeError(f"Job {job_id} has no stdin pipe")
+        data = text.encode("utf-8")
+        rec.process.stdin.write(data)
+        rec.process.stdin.flush()
+        return {"id": job_id, "sent_bytes": len(data), "pty": False}
 
     def jobs(self) -> list[dict[str, Any]]:
         return [rec.to_dict() for rec in self._jobs.values()]
@@ -210,6 +299,15 @@ class JobManager:
         if status != "running":
             return {"id": job_id, "status": status, "exit_code": rc, "killed": False}
 
+        if rec.is_pty and rec.pty_proc is not None:
+            try:
+                rec.pty_proc.terminate(force=True)
+            except Exception:
+                pass
+            status, rc = rec.poll_status()
+            return {"id": job_id, "status": status, "exit_code": rc, "killed": True}
+
+        assert rec.process is not None
         if sys.platform == "win32":
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(rec.process.pid)],
