@@ -20,7 +20,7 @@ from gw_repl.log_viewer import launch_log_viewer
 from gw_repl.skill_gen import write_skill_file
 from gw_repl.supervisor import ReplSupervisor
 from gw_repl.tray import run_tray
-from gw_repl.wait import wait_for_task
+from gw_repl.wait import wait_for_job, wait_for_many, wait_for_task
 from gw_repl.worker import ReplWorker
 
 
@@ -139,13 +139,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--root", default=None, help="Workspace root directory")
     p_logs.set_defaults(func=_cmd_logs)
 
-    p_wait = sub.add_parser("wait", help="Wait synchronously for a task result")
-    p_wait.add_argument("task_id", help="Task ID (filename without .py)")
+    p_wait = sub.add_parser("wait", help="Wait synchronously for task results or background jobs")
+    p_wait.add_argument("task_ids", nargs="*", help="One or more Task IDs (filenames without .py)")
     p_wait.add_argument("--root", default=None, help="Workspace root directory")
-    p_wait.add_argument("--timeout", type=float, default=30.0, help="Max seconds to wait")
+    p_wait.add_argument("--any", dest="wait_any", action="store_true", help="Return as soon as any task_id completes")
+    p_wait.add_argument("--all", dest="wait_all", action="store_true", help="Wait until all task_ids complete")
+    p_wait.add_argument("--job", default=None, help="Wait for a background job_id instead of task_ids")
+    p_wait.add_argument("--match", default=None, help="With --job, return early when log matches regex")
+    p_wait.add_argument("--until-output", action="store_true", help="With --job, return early when new log bytes arrive")
+    p_wait.add_argument("--tail-lines", type=int, default=80, help="Trailing log lines to print for --job")
+    p_wait.add_argument("--timeout", type=float, default=60.0, help="Max seconds to wait")
     p_wait.add_argument("--poll", type=float, default=0.05, help="Poll interval in seconds")
     p_wait.set_defaults(
-        func=lambda a: wait_for_task(a.task_id, resolve_root(a.root), timeout=a.timeout, poll=a.poll)
+        func=lambda a: (
+            wait_for_job(
+                job_id=a.job,
+                root_dir=resolve_root(a.root),
+                match=a.match,
+                until_output=a.until_output,
+                tail_lines=a.tail_lines,
+                timeout=a.timeout,
+                poll=a.poll,
+            )
+            if a.job
+            else wait_for_many(
+                task_ids=a.task_ids,
+                root_dir=resolve_root(a.root),
+                mode="any" if a.wait_any else "all",
+                timeout=a.timeout,
+                poll=a.poll,
+            )
+        )
     )
 
     for cmd_name, help_text in (
