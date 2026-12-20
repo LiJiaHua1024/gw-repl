@@ -14,6 +14,7 @@ from gw_repl.kernel import DEFAULT_MAX_INLINE_OUTPUT_CHARS, ReplKernel
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Isolated gw-repl kernel subprocess")
     parser.add_argument("--root", required=True, help="Workspace root directory")
+    parser.add_argument("--session", default="default", help="Session name for job/log isolation")
     parser.add_argument(
         "--max-inline-chars",
         type=int,
@@ -22,13 +23,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    # Reserve real stdout exclusively for JSON-line IPC so stray prints cannot corrupt framing.
     ipc_out = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr
 
     kernel = ReplKernel(
         root_dir=Path(args.root).resolve(),
         max_inline_output_chars=args.max_inline_chars,
+        session_name=args.session,
     )
 
     def send(obj: dict[str, Any]) -> None:
@@ -39,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
         {
             "ready": True,
             "pid": os.getpid(),
+            "session": args.session,
             "python": sys.executable,
             "cwd": os.getcwd(),
         }

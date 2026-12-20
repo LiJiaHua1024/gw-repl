@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -21,6 +22,13 @@ DIRECTIVE_RE = re.compile(r"^\s*#\s*gw-repl\s*:\s*([a-zA-Z0-9_]+)\s*=\s*(.+?)\s*
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def sanitize_session_name(raw: str | None) -> str:
+    if not raw:
+        return "default"
+    cleaned = "".join(c if c.isalnum() or c in "-_" else "_" for c in raw.strip())[:32]
+    return cleaned or "default"
 
 
 def parse_directives(code: str) -> dict[str, str]:
@@ -49,8 +57,14 @@ def _kill_process_tree(pid: int) -> None:
 class KernelClient:
     """Manages an isolated kernel_proc subprocess over JSON-line stdio pipes."""
 
-    def __init__(self, config: ReplConfig, python_exe: str | None = None) -> None:
+    def __init__(
+        self,
+        config: ReplConfig,
+        python_exe: str | None = None,
+        session_name: str = "default",
+    ) -> None:
         self.config = config
+        self.session_name = session_name
         self.python_exe = python_exe or config.python_exe
         self.proc: subprocess.Popen[str] | None = None
         self._resp_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
@@ -78,6 +92,8 @@ class KernelClient:
             "gw_repl.kernel_proc",
             "--root",
             str(self.config.root_dir),
+            "--session",
+            self.session_name,
             "--max-inline-chars",
             str(self.config.max_inline_output_chars),
         ]
@@ -103,7 +119,7 @@ class KernelClient:
             handshake = self._resp_queue.get(timeout=15.0)
         except queue.Empty as exc:
             self.force_kill()
-            raise RuntimeError(f"Kernel failed to start within 15s using {self.python_exe}") from exc
+            raise RuntimeError(f"Kernel[{self.session_name}] failed to start within 15s using {self.python_exe}") from exc
 
         if not handshake or not handshake.get("ready"):
             err_tail = ""
@@ -113,7 +129,9 @@ class KernelClient:
                 except Exception:
                     pass
             self.force_kill()
-            raise RuntimeError(f"Kernel exited during startup ({self.python_exe}): {err_tail.strip()}")
+            raise RuntimeError(
+                f"Kernel[{self.session_name}] exited during startup ({self.python_exe}): {err_tail.strip()}"
+            )
 
         self.kernel_pid = int(handshake.get("pid", self.proc.pid))
         self.cwd = str(handshake.get("cwd", self.config.root_dir))
@@ -179,8 +197,199 @@ class KernelClient:
         self.kernel_pid = None
 
 
+@dataclass
+class PendingTask:
+    task_id: str
+    session: str
+    code: str
+    running_py: Path
+    meta_path: Path
+    out_path: Path
+    timeout_sec: float
+    target_python: str | None
+    done_event: threading.Event
+
+
+class SessionSlot:
+    """Dedicated worker thread + isolated KernelClient for one named session."""
+
+    def __init__(self, supervisor: ReplSupervisor, name: str) -> None:
+        self.supervisor = supervisor
+        self.name = name
+        self.kernel = KernelClient(supervisor.config, session_name=name)
+        self.task_queue: queue.Queue[PendingTask | None] = queue.Queue()
+        self.current_task: str | None = None
+        self.last_active_epoch: float = time.time()
+        self.closed = False
+        self._abort_current = threading.Event()
+        self.thread = threading.Thread(target=self._run_loop, name=f"gw-repl-{name}", daemon=True)
+        self.thread.start()
+
+    def enqueue(self, task: PendingTask) -> None:
+        self.last_active_epoch = time.time()
+        self.task_queue.put(task)
+
+    def has_running_jobs(self) -> bool:
+        return any(j.get("status") == "running" for j in self.kernel.jobs)
+
+    def is_idle(self) -> bool:
+        return self.current_task is None and self.task_queue.empty()
+
+    def restart(self) -> None:
+        self._abort_current.set()
+        if self.current_task is None and self.kernel.is_alive():
+            self.kernel.start()
+            self._abort_current.clear()
+
+    def close(self, kill_jobs: bool = True) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self._abort_current.set()
+        self.task_queue.put(None)
+        self.thread.join(timeout=4.0)
+        self.kernel.stop(kill_jobs=kill_jobs)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "session": self.name,
+            "kernel_pid": self.kernel.kernel_pid,
+            "python_exe": self.kernel.python_exe,
+            "status": "busy" if self.current_task else "idle",
+            "current_task": self.current_task,
+            "cwd": self.kernel.cwd,
+            "last_active_epoch": round(self.last_active_epoch, 3),
+            "vars": dict(self.kernel.vars),
+            "jobs": list(self.kernel.jobs),
+        }
+
+    def _run_loop(self) -> None:
+        while not self.closed:
+            try:
+                task = self.task_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if task is None:
+                break
+            self._execute_task(task)
+
+    def _execute_task(self, task: PendingTask) -> None:
+        sup = self.supervisor
+        self._abort_current.clear()
+        self.current_task = task.task_id
+        self.last_active_epoch = time.time()
+        sup.write_state(force=True)
+        sup._log(f"RUN  [{self.name}] {task.task_id}")
+
+        t0 = time.perf_counter()
+        status_override: str | None = None
+        try:
+            target_py = task.target_python or self.kernel.python_exe
+            self.kernel.ensure_running(python_exe=target_py)
+            self.kernel.send_request(
+                {
+                    "op": "exec",
+                    "task_id": task.task_id,
+                    "code": task.code,
+                    "filename": str(task.running_py),
+                }
+            )
+            deadline = time.time() + task.timeout_sec
+            resp: dict[str, Any] | None = None
+            timed_out = False
+            while True:
+                if sup._stop_event.is_set() or self._abort_current.is_set():
+                    timed_out = True
+                    status_override = "ABORTED"
+                    break
+                got, item = self.kernel.poll_response(timeout=0.1)
+                if got:
+                    resp = item
+                    break
+                if time.time() >= deadline:
+                    timed_out = True
+                    status_override = "TIMEOUT_KILLED"
+                    break
+
+            elapsed = time.perf_counter() - t0
+            if timed_out:
+                self.kernel.force_kill()
+                if not sup._stop_event.is_set() and not self.closed:
+                    self.kernel.start()
+                outcome = ExecOutcome(
+                    ok=False,
+                    elapsed_sec=elapsed,
+                    stdout="",
+                    stderr=(
+                        f"Task exceeded hard timeout ({task.timeout_sec:.1f}s) or was aborted; "
+                        f"kernel[{self.name}] killed and respawned."
+                    ),
+                    result_repr=None,
+                    tb=None,
+                )
+            elif resp is None:
+                self.kernel.force_kill()
+                if not sup._stop_event.is_set() and not self.closed:
+                    self.kernel.start()
+                status_override = "KERNEL_CRASHED"
+                outcome = ExecOutcome(
+                    ok=False,
+                    elapsed_sec=elapsed,
+                    stdout="",
+                    stderr=f"Kernel[{self.name}] subprocess exited unexpectedly and was respawned.",
+                    result_repr=None,
+                    tb=None,
+                )
+            else:
+                od = resp["outcome"]
+                outcome = ExecOutcome(**od)
+                self.kernel.cwd = str(resp.get("cwd", self.kernel.cwd))
+                self.kernel.vars = dict(resp.get("vars", {}))
+                self.kernel.jobs = list(resp.get("jobs", []))
+        except Exception as exc:
+            outcome = ExecOutcome(
+                ok=False,
+                elapsed_sec=time.perf_counter() - t0,
+                stdout="",
+                stderr=f"Supervisor error: {exc}",
+                result_repr=None,
+                tb=None,
+            )
+
+        _atomic_write_text(
+            task.out_path,
+            format_outcome(
+                task.task_id,
+                outcome,
+                status_override=status_override,
+                cwd=self.kernel.cwd,
+            ),
+        )
+
+        done_py = sup.config.done_dir / task.running_py.name
+        if done_py.exists():
+            done_py = sup.config.done_dir / f"{task.task_id}_{int(time.time())}.py"
+        try:
+            os.replace(task.running_py, done_py)
+        except OSError:
+            pass
+        if task.meta_path.exists():
+            try:
+                task.meta_path.unlink()
+            except OSError:
+                pass
+
+        tag = status_override or ("OK" if outcome.ok else "ERR")
+        sup._log(f"{tag:<4} [{self.name}] {task.task_id} ({outcome.elapsed_sec:.2f}s)")
+        sup.last_completed_task = task.task_id
+        self.current_task = None
+        self.last_active_epoch = time.time()
+        sup.write_state(force=True)
+        task.done_event.set()
+
+
 class ReplSupervisor:
-    """Out-of-process supervisor managing file queue, heartbeats, timeouts, and kernel recovery."""
+    """Out-of-process supervisor managing file queue, parallel session kernels, heartbeats, and recovery."""
 
     def __init__(
         self,
@@ -190,16 +399,41 @@ class ReplSupervisor:
         self.config = config if isinstance(config, ReplConfig) else load_config(cli_root=config)
         self.config.ensure_dirs()
         self.on_state_change = on_state_change
-        self.kernel = KernelClient(self.config)
         self.log_path = self.config.logs_dir / "supervisor.log"
         self.started_at = _now_iso()
-        self.current_task: str | None = None
+        self.last_completed_task: str | None = None
         self.paused = False
+        self._seq = 0
         self._stop_event = threading.Event()
         self._restart_requested = threading.Event()
         self._lock = threading.Lock()
+        self._sessions_lock = threading.Lock()
+        self._sessions: dict[str, SessionSlot] = {}
         self._last_heartbeat = 0.0
         self._last_state: dict[str, Any] = {}
+        self._get_or_create_session("default")
+
+    @property
+    def kernel(self) -> KernelClient:
+        """Default session kernel (backwards-compatible accessor)."""
+        return self._get_or_create_session("default").kernel
+
+    @property
+    def current_task(self) -> str | None:
+        with self._sessions_lock:
+            for slot in self._sessions.values():
+                if slot.current_task:
+                    return slot.current_task
+        return None
+
+    def _get_or_create_session(self, name: str) -> SessionSlot:
+        clean = sanitize_session_name(name)
+        with self._sessions_lock:
+            slot = self._sessions.get(clean)
+            if slot is None or slot.closed:
+                slot = SessionSlot(self, clean)
+                self._sessions[clean] = slot
+            return slot
 
     def _log(self, msg: str) -> None:
         line = f"[{_now_iso()}] {msg}"
@@ -251,30 +485,44 @@ class ReplSupervisor:
 
     def write_state(self, force: bool = False, status_override: str | None = None) -> None:
         now = time.time()
-        if not force and (now - self._last_heartbeat) < self.config.heartbeat_interval_sec:
-            return
-        self._last_heartbeat = now
-        payload: dict[str, Any] = {
-            "pid": os.getpid(),
-            "kernel_pid": self.kernel.kernel_pid,
-            "python_exe": self.kernel.python_exe,
-            "mode": "supervisor",
-            "status": self._compute_status(status_override),
-            "paused": self.paused,
-            "current_task": self.current_task,
-            "cwd": self.kernel.cwd,
-            "started_at": self.started_at,
-            "heartbeat_at": _now_iso(),
-            "heartbeat_epoch": round(now, 3),
-            "sentinel": self.config.sentinel,
-            "vars": self.kernel.vars,
-            "jobs": self.kernel.jobs,
-        }
-        _atomic_write_text(
-            self.config.state_path,
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        )
         with self._lock:
+            if not force and (now - self._last_heartbeat) < self.config.heartbeat_interval_sec:
+                return
+            self._last_heartbeat = now
+            self._seq += 1
+            seq = self._seq
+
+            with self._sessions_lock:
+                sessions_map = {name: slot.snapshot() for name, slot in self._sessions.items()}
+
+            default_sess = sessions_map.get("default", {})
+            all_jobs: list[dict[str, Any]] = []
+            for s in sessions_map.values():
+                all_jobs.extend(s.get("jobs", []))
+
+            payload: dict[str, Any] = {
+                "seq": seq,
+                "pid": os.getpid(),
+                "kernel_pid": default_sess.get("kernel_pid"),
+                "python_exe": default_sess.get("python_exe", self.config.python_exe),
+                "mode": "supervisor",
+                "status": self._compute_status(status_override),
+                "paused": self.paused,
+                "current_task": self.current_task,
+                "last_completed_task": self.last_completed_task,
+                "cwd": default_sess.get("cwd", str(self.config.root_dir)),
+                "started_at": self.started_at,
+                "heartbeat_at": _now_iso(),
+                "heartbeat_epoch": round(now, 3),
+                "sentinel": self.config.sentinel,
+                "vars": default_sess.get("vars", {}),
+                "jobs": all_jobs,
+                "sessions": sessions_map,
+            }
+            _atomic_write_text(
+                self.config.state_path,
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            )
             self._last_state = payload
         if self.on_state_change:
             try:
@@ -305,11 +553,33 @@ class ReplSupervisor:
         elif cmd == "restart_kernel":
             self.request_restart_kernel()
 
-    def process_one(self) -> bool:
+    def reclaim_idle_sessions(self, max_idle_sec: float | None = None) -> list[str]:
+        limit = self.config.idle_session_timeout_sec if max_idle_sec is None else max_idle_sec
+        now = time.time()
+        to_close: list[SessionSlot] = []
+        with self._sessions_lock:
+            for name, slot in list(self._sessions.items()):
+                if name == "default":
+                    continue
+                if slot.is_idle() and not slot.has_running_jobs() and (now - slot.last_active_epoch) >= limit:
+                    to_close.append(self._sessions.pop(name))
+        reclaimed: list[str] = []
+        for slot in to_close:
+            slot.close(kill_jobs=False)
+            reclaimed.append(slot.name)
+            self._log(f"Reclaimed idle session '{slot.name}'.")
+        if reclaimed:
+            self.write_state(force=True)
+        return reclaimed
+
+    def _claim_and_dispatch(self, max_tasks: int | None = None) -> list[PendingTask]:
         if self.paused:
-            return False
+            return []
+        dispatched: list[PendingTask] = []
         candidates = sorted(self.config.inbox_dir.glob("*.py"))
         for src in candidates:
+            if max_tasks is not None and len(dispatched) >= max_tasks:
+                break
             code = extract_ready_code(src, sentinel=self.config.sentinel)
             if code is None:
                 continue
@@ -325,23 +595,24 @@ class ReplSupervisor:
                 continue
 
             directives = parse_directives(code)
+            session_name = sanitize_session_name(directives.get("session"))
             timeout_sec = self.config.default_task_timeout_sec
             if "timeout" in directives:
                 try:
                     timeout_sec = max(0.2, float(directives["timeout"]))
                 except ValueError:
                     pass
-            target_python = directives.get("python") or self.kernel.python_exe
+            target_python = directives.get("python")
 
-            self.current_task = task_id
             _atomic_write_text(
                 meta_path,
                 json.dumps(
                     {
                         "task_id": task_id,
+                        "session": session_name,
                         "status": "running",
                         "timeout_sec": timeout_sec,
-                        "python_exe": target_python,
+                        "python_exe": target_python or self.config.python_exe,
                         "started_at": _now_iso(),
                         "started_epoch": round(time.time(), 3),
                     },
@@ -349,113 +620,44 @@ class ReplSupervisor:
                 )
                 + "\n",
             )
-            self.write_state(force=True)
-            self._log(f"RUN  {task_id}")
 
-            t0 = time.perf_counter()
-            status_override: str | None = None
-            try:
-                self.kernel.ensure_running(python_exe=target_python)
-                self.kernel.send_request(
-                    {
-                        "op": "exec",
-                        "task_id": task_id,
-                        "code": code,
-                        "filename": str(running_py),
-                    }
-                )
-                deadline = time.time() + timeout_sec
-                resp: dict[str, Any] | None = None
-                timed_out = False
-                while True:
-                    self._check_control_file()
-                    self.write_state(force=False)
-                    if self._stop_event.is_set() or self._restart_requested.is_set():
-                        timed_out = True
-                        status_override = "ABORTED"
-                        break
-                    got, item = self.kernel.poll_response(timeout=0.1)
-                    if got:
-                        resp = item
-                        break
-                    if time.time() >= deadline:
-                        timed_out = True
-                        status_override = "TIMEOUT_KILLED"
-                        break
-
-                elapsed = time.perf_counter() - t0
-                if timed_out:
-                    self.kernel.force_kill()
-                    self.kernel.start()
-                    outcome = ExecOutcome(
-                        ok=False,
-                        elapsed_sec=elapsed,
-                        stdout="",
-                        stderr=f"Task exceeded hard timeout ({timeout_sec:.1f}s) or was aborted; kernel killed and respawned.",
-                        result_repr=None,
-                        tb=None,
-                    )
-                elif resp is None:
-                    self.kernel.force_kill()
-                    self.kernel.start()
-                    status_override = "KERNEL_CRASHED"
-                    outcome = ExecOutcome(
-                        ok=False,
-                        elapsed_sec=elapsed,
-                        stdout="",
-                        stderr="Kernel subprocess exited unexpectedly and was respawned.",
-                        result_repr=None,
-                        tb=None,
-                    )
-                else:
-                    od = resp["outcome"]
-                    outcome = ExecOutcome(**od)
-                    self.kernel.cwd = str(resp.get("cwd", self.kernel.cwd))
-                    self.kernel.vars = dict(resp.get("vars", {}))
-                    self.kernel.jobs = list(resp.get("jobs", []))
-            except Exception as exc:
-                outcome = ExecOutcome(
-                    ok=False,
-                    elapsed_sec=time.perf_counter() - t0,
-                    stdout="",
-                    stderr=f"Supervisor error: {exc}",
-                    result_repr=None,
-                    tb=None,
-                )
-
-            _atomic_write_text(
-                out_path,
-                format_outcome(
-                    task_id,
-                    outcome,
-                    status_override=status_override,
-                    cwd=self.kernel.cwd,
-                ),
+            task = PendingTask(
+                task_id=task_id,
+                session=session_name,
+                code=code,
+                running_py=running_py,
+                meta_path=meta_path,
+                out_path=out_path,
+                timeout_sec=timeout_sec,
+                target_python=target_python,
+                done_event=threading.Event(),
             )
+            slot = self._get_or_create_session(session_name)
+            slot.enqueue(task)
+            dispatched.append(task)
+        return dispatched
 
-            done_py = self.config.done_dir / src.name
-            if done_py.exists():
-                done_py = self.config.done_dir / f"{task_id}_{int(time.time())}.py"
-            try:
-                os.replace(running_py, done_py)
-            except OSError:
-                pass
-            if meta_path.exists():
-                try:
-                    meta_path.unlink()
-                except OSError:
-                    pass
+    def dispatch_ready(self) -> list[PendingTask]:
+        return self._claim_and_dispatch(max_tasks=None)
 
-            tag = status_override or ("OK" if outcome.ok else "ERR")
-            self._log(f"{tag:<4} {task_id} ({outcome.elapsed_sec:.2f}s)")
-            self.current_task = None
-            self.write_state(force=True)
-            return True
-        return False
+    def process_one(self, wait_complete: bool = True) -> bool:
+        tasks = self._claim_and_dispatch(max_tasks=1)
+        if not tasks:
+            return False
+        if wait_complete:
+            tasks[0].done_event.wait()
+        return True
+
+    def stop_all_sessions(self, kill_jobs: bool = True) -> None:
+        with self._sessions_lock:
+            slots = list(self._sessions.values())
+            self._sessions.clear()
+        for slot in slots:
+            slot.close(kill_jobs=kill_jobs)
 
     def run_forever(self, once: bool = False) -> None:
         self._log(
-            f"gw-repl supervisor started (pid={os.getpid()}, root={self.config.root_dir}, python={self.kernel.python_exe})"
+            f"gw-repl supervisor started (pid={os.getpid()}, root={self.config.root_dir}, python={self.config.python_exe})"
         )
         self.kernel.start()
         self.write_state(force=True)
@@ -464,19 +666,26 @@ class ReplSupervisor:
                 self._check_control_file()
                 if self._restart_requested.is_set():
                     self._restart_requested.clear()
-                    self._log("Restarting isolated kernel subprocess...")
-                    self.kernel.start()
+                    self._log("Restarting all session kernel subprocesses...")
+                    with self._sessions_lock:
+                        slots = list(self._sessions.values())
+                    for slot in slots:
+                        slot.restart()
                     self.write_state(force=True)
 
-                did_work = self.process_one()
+                dispatched = self.dispatch_ready()
                 if once:
+                    for t in dispatched:
+                        t.done_event.wait()
                     break
-                if not did_work:
+
+                self.reclaim_idle_sessions()
+                if not dispatched:
                     self.write_state(force=False)
                     time.sleep(self.config.poll_interval_sec)
         except KeyboardInterrupt:
             self._log("gw-repl supervisor interrupted.")
         finally:
-            self.kernel.stop(kill_jobs=True)
+            self.stop_all_sessions(kill_jobs=True)
             self._log("gw-repl supervisor stopped.")
             self.write_state(force=True, status_override="stopped")

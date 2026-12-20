@@ -32,12 +32,15 @@ class ReplKernel:
         self,
         root_dir: Path,
         max_inline_output_chars: int = DEFAULT_MAX_INLINE_OUTPUT_CHARS,
+        session_name: str = "default",
     ) -> None:
         self.root_dir = root_dir
+        self.session_name = session_name
         self.logs_dir = root_dir / "logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.max_inline_output_chars = max_inline_output_chars
-        self.job_manager = JobManager(root_dir)
+        prefix = "" if session_name == "default" else session_name
+        self.job_manager = JobManager(root_dir, session_prefix=prefix)
         self.namespace: dict[str, Any] = {}
         self._builtin_keys: set[str] = set()
         self.reset()
@@ -49,8 +52,10 @@ class ReplKernel:
                 "__name__": "__gw_repl__",
                 "__builtins__": __builtins__,
                 "ROOT_DIR": self.root_dir,
+                "SESSION_NAME": self.session_name,
                 "sh": self.job_manager.sh,
                 "spawn": self.job_manager.spawn,
+                "send": self.job_manager.send,
                 "jobs": self.job_manager.jobs,
                 "tail": self.job_manager.tail,
                 "kill": self.job_manager.kill,
@@ -59,10 +64,8 @@ class ReplKernel:
                 "cwd": os.getcwd,
             }
         )
-        if hasattr(self.job_manager, "send"):
-            self.namespace["send"] = self.job_manager.send
         self._builtin_keys = set(self.namespace.keys())
-        return "REPL namespace reset (background jobs kept)."
+        return f"REPL namespace reset for session '{self.session_name}' (background jobs kept)."
 
     def _cd(self, path: str | Path) -> str:
         os.chdir(path)
