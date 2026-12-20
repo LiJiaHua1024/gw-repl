@@ -10,7 +10,7 @@ allowed-tools: client
 
 ## Core Workflow
 
-1. Check `<GW_REPL_ROOT>\state.json` to confirm `heartbeat_epoch` is recent and `status` is not `stopped`.
-2. Write `<GW_REPL_ROOT>\inbox\<task_id>.py` ending with `# __GW_REPL_EOF__` as the last non-empty line.
-3. Run `gw-repl wait <task_id> --root "<GW_REPL_ROOT>" --timeout 30` (or read `<GW_REPL_ROOT>\outbox\<task_id>.out.txt`).
-4. Use pre-injected helpers: `sh()`, `spawn(..., pty=False)`, `send()`, `jobs()`, `tail()`, `kill()`, `cd()`, `cwd()`, `reset()`.
+1. Check `<GW_REPL_ROOT>\state.json` to confirm `heartbeat_epoch` is recent and `status` is not `stopped` (desktop client must be connected).
+2. Write `<GW_REPL_ROOT>\inbox\<task_id>.py` ending with `# __GW_REPL_EOF__` as the last non-empty line. Optional headers: `# gw-repl: session=<name>`, `# gw-repl: timeout=<sec>`, `# gw-repl: python=<venv_python>`.
+3. Wait synchronously with `gw-repl wait <task_id> --root "<GW_REPL_ROOT>" --timeout 60` (also supports `--any`, `--all`, `--job <id>`, `--match <regex>`, `--until-output`). Never use cloud sandbox `sleep` loops.
+4. Use pre-injected helpers: `sh()`, `spawn(..., pty=False)`, `send()`, `jobs()`, `tail(..., since_last=False)`, `kill()`, `cd()`, `cwd()`, `reset()`.
