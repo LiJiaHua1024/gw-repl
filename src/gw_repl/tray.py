@@ -64,7 +64,7 @@ def _open_path(path: Path) -> None:
 
 
 def _open_log_viewer_process(root_dir: Path, python_exe: str) -> None:
-    """Spawn the tkinter live log viewer in a separate windowless process."""
+    """Fallback: spawn the tkinter live log viewer in a separate windowless process."""
     env = os.environ.copy()
     src_dir = str(Path(__file__).resolve().parent.parent)
     existing_pp = env.get("PYTHONPATH", "")
@@ -100,6 +100,15 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
     cfg = load_config(cli_root=root, cli_python=python_exe)
     icon_cache = {s: render_tray_icon(s) for s in STATUS_COLORS}
     icon_ref: dict[str, Any] = {"icon": None, "last_sig": None, "last_status": "idle"}
+
+    # Pre-warm the instant flyout window on the main thread so left-click opens in <30ms.
+    flyout: Any = None
+    try:
+        from gw_repl.log_viewer import LogFlyoutApp
+
+        flyout = LogFlyoutApp(cfg.root_dir, flyout_mode=True)
+    except Exception:
+        flyout = None
 
     def _on_state_change(snapshot: dict[str, Any]) -> None:
         ic = icon_ref.get("icon")
@@ -147,14 +156,19 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
         supervisor.request_restart_kernel()
 
     def _view_logs(_ic: Any, _item: Any) -> None:
-        _open_log_viewer_process(cfg.root_dir, cfg.python_exe)
+        if flyout is not None:
+            flyout.request_toggle()
+        else:
+            _open_log_viewer_process(cfg.root_dir, cfg.python_exe)
 
     def _quit(ic: Any, _item: Any) -> None:
         supervisor.request_stop()
+        if flyout is not None:
+            flyout.request_quit()
         ic.stop()
 
     menu = pystray.Menu(
-        pystray.MenuItem("View Live Logs", _view_logs, default=True),
+        pystray.MenuItem("Toggle Live Logs", _view_logs, default=True),
         pystray.MenuItem(_status_label, None, enabled=False),
         pystray.MenuItem(f"Root: {cfg.root_dir}", None, enabled=False),
         pystray.Menu.SEPARATOR,
@@ -175,9 +189,17 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
     )
     icon_ref["icon"] = icon
     try:
-        icon.run()
+        if flyout is not None and hasattr(icon, "run_detached"):
+            icon.run_detached()
+            flyout.run()
+        else:
+            icon.run()
     finally:
         supervisor.request_stop()
+        try:
+            icon.stop()
+        except Exception:
+            pass
         sup_thread.join(timeout=5.0)
     return 0
 

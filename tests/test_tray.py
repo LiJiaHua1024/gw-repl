@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from gw_repl.log_viewer import discover_log_sources, read_tail_text, resolve_latest_outbox
+from gw_repl.log_viewer import (
+    compute_flyout_geometry,
+    discover_log_sources,
+    read_tail_text,
+    resolve_latest_outbox,
+    should_suppress_reopen,
+)
 from gw_repl.tray import STATUS_COLORS, compute_tray_signature, render_tray_icon
 
 
@@ -42,3 +48,22 @@ def test_log_viewer_discovers_sources_and_reads_tail(tmp_path: Path) -> None:
     assert "Job/Log: j001_demo.log" in labels
     assert resolve_latest_outbox(tmp_path) == out1
     assert "line2" in read_tail_text(sup_log)
+
+
+def test_flyout_geometry_anchors_bottom_right() -> None:
+    w, h, x, y = compute_flyout_geometry((0, 0, 1920, 1040), width=700, height=440, margin=12)
+    assert (w, h) == (700, 440)
+    assert x == 1920 - 700 - 12
+    assert y == 1040 - 440 - 12
+
+    # Small screen clamps cleanly inside work area
+    w2, h2, x2, y2 = compute_flyout_geometry((0, 0, 600, 400), width=700, height=440, margin=12)
+    assert w2 <= 600 - 24
+    assert h2 <= 400 - 24
+    assert x2 >= 12 and y2 >= 12
+
+
+def test_flyout_reopen_debounce_prevents_bounce() -> None:
+    assert should_suppress_reopen(now_mono=10.2, last_auto_hide_mono=10.0, debounce_sec=0.35) is True
+    assert should_suppress_reopen(now_mono=10.5, last_auto_hide_mono=10.0, debounce_sec=0.35) is False
+    assert should_suppress_reopen(now_mono=10.1, last_auto_hide_mono=0.0, debounce_sec=0.35) is False
