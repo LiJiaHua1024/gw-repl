@@ -49,6 +49,7 @@ class JobRecord:
     process: subprocess.Popen[bytes] | None = None
     pty_proc: Any = None
     _log_handle: Any = field(default=None, repr=False)
+    _tail_cursor: int = field(default=0, repr=False)
 
     @property
     def pid(self) -> int | None:
@@ -95,10 +96,11 @@ class JobRecord:
 
 
 class JobManager:
-    def __init__(self, root_dir: Path) -> None:
+    def __init__(self, root_dir: Path, session_prefix: str = "") -> None:
         self.root_dir = root_dir
         self.logs_dir = root_dir / "logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.session_prefix = session_prefix
         self._jobs: dict[str, JobRecord] = {}
         self._counter = 0
 
@@ -161,7 +163,8 @@ class JobManager:
     ) -> str:
         self._counter += 1
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)[:32] or "job"
-        job_id = f"j{self._counter:03d}_{safe_name}"
+        prefix = f"{self.session_prefix}_" if self.session_prefix else ""
+        job_id = f"{prefix}j{self._counter:03d}_{safe_name}"
         work_dir = str(cwd) if cwd is not None else os.getcwd()
         log_path = self.logs_dir / f"{job_id}.log"
 
@@ -280,14 +283,23 @@ class JobManager:
     def jobs(self) -> list[dict[str, Any]]:
         return [rec.to_dict() for rec in self._jobs.values()]
 
-    def tail(self, job_id: str, lines: int = 50) -> str:
+    def tail(self, job_id: str, lines: int = 50, since_last: bool = False) -> str:
         rec = self._jobs.get(job_id)
         if rec is None:
             raise KeyError(f"Unknown job_id: {job_id}")
         rec.poll_status()
         if not rec.log_path.exists():
             return ""
-        text = rec.log_path.read_text(encoding="utf-8", errors="replace")
+        if since_last:
+            with open(rec.log_path, "rb") as fh:
+                fh.seek(rec._tail_cursor)
+                chunk = fh.read()
+                rec._tail_cursor = fh.tell()
+            return chunk.decode("utf-8", errors="replace")
+
+        data = rec.log_path.read_bytes()
+        rec._tail_cursor = len(data)
+        text = data.decode("utf-8", errors="replace")
         all_lines = text.splitlines()
         return "\n".join(all_lines[-lines:])
 

@@ -9,7 +9,13 @@ import time
 from pathlib import Path
 
 from gw_repl import __version__
-from gw_repl.config import detect_real_python, load_config, resolve_root, write_default_config
+from gw_repl.config import (
+    detect_cloud_sync_provider,
+    detect_real_python,
+    load_config,
+    resolve_root,
+    write_default_config,
+)
 from gw_repl.log_viewer import launch_log_viewer
 from gw_repl.skill_gen import write_skill_file
 from gw_repl.supervisor import ReplSupervisor
@@ -38,6 +44,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
     print(f"  config : {cfg_path}")
     print(f"  skill  : {skill_path}")
     print(f"  python : {cfg.python_exe}")
+    cloud = detect_cloud_sync_provider(root)
+    if cloud:
+        print(f"  [WARN] Workspace sits inside a {cloud} synced folder ({root}).")
+        print("         Cloud sync can lock files or delay inbox/outbox updates; prefer a plain local path like D:\\gw-repl.")
     return 0
 
 
@@ -79,6 +89,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  config.toml   : {cfg.config_path.exists()}")
     print(f"  active python : {cfg.python_exe}")
     print(f"  real python   : {detect_real_python()}")
+    cloud = detect_cloud_sync_provider(cfg.root_dir)
+    if cloud:
+        print(f"  [WARN] Workspace sits inside a {cloud} synced folder; prefer a plain local directory.")
     if py_which and "WindowsApps" in py_which:
         print(f"  [WARN] 'python' in PATH resolves to Microsoft Store alias: {py_which}")
         print("         Disable python.exe App Execution Alias in Windows Settings or use 'py -3'.")

@@ -19,7 +19,10 @@ def _now_iso() -> str:
 
 def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, path)
 
 
@@ -84,6 +87,8 @@ class ReplWorker:
         )
         self.started_at = _now_iso()
         self.current_task: str | None = None
+        self.last_completed_task: str | None = None
+        self._seq = 0
         self._last_heartbeat = 0.0
 
     def write_state(self, force: bool = False, status_override: str | None = None) -> None:
@@ -91,10 +96,13 @@ class ReplWorker:
         if not force and (now - self._last_heartbeat) < self.config.heartbeat_interval_sec:
             return
         self._last_heartbeat = now
+        self._seq += 1
         payload: dict[str, Any] = {
+            "seq": self._seq,
             "pid": os.getpid(),
             "status": status_override or ("busy" if self.current_task else "idle"),
             "current_task": self.current_task,
+            "last_completed_task": self.last_completed_task,
             "cwd": os.getcwd(),
             "started_at": self.started_at,
             "heartbeat_at": _now_iso(),
@@ -160,6 +168,7 @@ class ReplWorker:
                 f"[{_now_iso()}] {status_tag:<4} {task_id} ({outcome.elapsed_sec:.2f}s)",
                 flush=True,
             )
+            self.last_completed_task = task_id
             self.current_task = None
             self.write_state(force=True)
             return True
