@@ -10,24 +10,30 @@ from pathlib import Path
 
 from gw_repl import __version__
 from gw_repl.config import (
+    MIN_RPC_TOKEN_LEN,
     detect_cloud_sync_provider,
     detect_real_python,
+    ensure_bridge_local_config,
+    export_client_bridge_config,
     load_config,
+    mask_secret,
     resolve_root,
     write_default_config,
 )
 from gw_repl.log_viewer import launch_log_viewer
+from gw_repl.proxy_relay import resolve_proxy_decision
 from gw_repl.skill_gen import write_skill_file
 from gw_repl.supervisor import ReplSupervisor
 from gw_repl.tray import run_tray
-from gw_repl.wait import wait_for_job, wait_for_many, wait_for_task
+from gw_repl.tunnel import auto_provision_named_tunnel, download_cloudflared_binary, resolve_cloudflared_binary
+from gw_repl.wait import wait_for_job, wait_for_many
 from gw_repl.worker import ReplWorker
 
 
 def _send_control(root: Path, command: str) -> int:
     ctrl_path = root / "control.json"
     ctrl_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ctrl_path.with_name("control.json.tmp")
+    tmp = ctrl_path.with_name(f"control.{os.getpid()}.tmp")
     tmp.write_text(json.dumps({"command": command, "ts": time.time()}, indent=2), encoding="utf-8")
     os.replace(tmp, ctrl_path)
     print(f"Sent '{command}' signal to {ctrl_path}")
@@ -39,9 +45,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
     cfg = load_config(cli_root=root, cli_python=args.python)
     cfg.ensure_dirs()
     cfg_path = write_default_config(root, python_exe=cfg.python_exe)
+    bridge_local = ensure_bridge_local_config(root, enable_rpc=True)
     skill_path = write_skill_file(root, sentinel=cfg.sentinel)
     print(f"Initialized gw-repl workspace at: {root}")
     print(f"  config : {cfg_path}")
+    print(f"  bridge : {bridge_local} (untracked local /rpc & tunnel secrets)")
     print(f"  skill  : {skill_path}")
     print(f"  python : {cfg.python_exe}")
     cloud = detect_cloud_sync_provider(root)
@@ -87,6 +95,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"gw-repl v{__version__} doctor")
     print(f"  root_dir      : {cfg.root_dir} (exists={cfg.root_dir.exists()})")
     print(f"  config.toml   : {cfg.config_path.exists()}")
+    print(
+        f"  bridge.local  : {cfg.bridge_local_path.exists()} "
+        f"(rpc_enabled={cfg.rpc_enabled}, port={cfg.rpc_port}, "
+        f"token_ok={len(cfg.rpc_token) >= MIN_RPC_TOKEN_LEN})"
+    )
     print(f"  active python : {cfg.python_exe}")
     print(f"  real python   : {detect_real_python()}")
     cloud = detect_cloud_sync_provider(cfg.root_dir)
@@ -103,13 +116,119 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     ):
         ok = importlib.util.find_spec(mod) is not None
         print(f"  dep {mod:<8}  : {'OK' if ok else 'missing'} ({purpose})")
+
+    cf_bin = resolve_cloudflared_binary(cfg)
+    print(f"  cloudflared   : {cf_bin or 'missing (run gw-repl install-cloudflared)'}")
+    try:
+        decision = resolve_proxy_decision(proxy_mode=cfg.proxy_mode, explicit_proxy_url=cfg.proxy_url)
+        proxy_desc = f" -> {decision.proxy.masked_url}" if decision.proxy else ""
+        print(f"  7844 transport: {decision.mode}{proxy_desc} ({decision.reason})")
+    except Exception as exc:
+        print(f"  7844 transport: error ({exc})")
+
+    print(f"  allowed_roots : {[str(p) for p in cfg.effective_allowed_roots]}")
+
     state_path = cfg.state_path
     if state_path.exists():
         data = json.loads(state_path.read_text(encoding="utf-8"))
         age = time.time() - float(data.get("heartbeat_epoch", 0))
         print(f"  worker state  : {data.get('status')} (pid={data.get('pid')}, heartbeat {age:.1f}s ago)")
+        rpc = data.get("rpc") if isinstance(data.get("rpc"), dict) else {}
+        if rpc:
+            last_req = (
+                f"last={rpc.get('last_status_code')} {rpc.get('last_op')} (#{rpc.get('total_requests', 0)})"
+                if rpc.get("total_requests")
+                else "no requests yet"
+            )
+            print(
+                f"  rpc bridge    : {'online' if rpc.get('enabled') else 'off'} "
+                f"({rpc.get('listen_addr') or 'stopped'}, {last_req})"
+            )
+        tun = data.get("tunnel") if isinstance(data.get("tunnel"), dict) else {}
+        if tun:
+            print(
+                f"  cf tunnel     : {tun.get('state', 'off')} "
+                f"(url={tun.get('rpc_url') or 'none'}, relay={tun.get('relay_mode')}, "
+                f"conns={tun.get('registered_connections', 0)}, reconnects={tun.get('reconnect_count', 0)})"
+            )
     else:
         print("  worker state  : offline (no state.json)")
+    return 0
+
+
+def _cmd_tunnel(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    action = args.action
+    if action == "status":
+        state_path = root / "state.json"
+        if not state_path.exists():
+            print(f"OFFLINE (no state.json at {root})")
+            return 1
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        print(
+            json.dumps(
+                {
+                    "rpc": data.get("rpc"),
+                    "tunnel": data.get("tunnel"),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    return _send_control(root, f"tunnel_{action}")
+
+
+def _cmd_export_bridge(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    ensure_bridge_local_config(root)
+    cfg = load_config(cli_root=root)
+
+    live_pub: str | None = None
+    if cfg.state_path.exists():
+        try:
+            st = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+            tun = st.get("tunnel") if isinstance(st.get("tunnel"), dict) else {}
+            if tun.get("public_url"):
+                live_pub = str(tun["public_url"])
+        except Exception:
+            pass
+
+    out_path = Path(args.out).expanduser().resolve() if args.out else None
+    written = export_client_bridge_config(cfg, public_url=live_pub, out_path=out_path)
+    exported = json.loads(written.read_text(encoding="utf-8"))
+    print(f"Exported private client bridge config to: {written}")
+    print(f"  rpc_url   : {exported.get('rpc_url') or '(empty - set public_hostname or start quick tunnel)'}")
+    print(f"  rpc_token : {mask_secret(exported.get('rpc_token'))} (len={len(exported.get('rpc_token', ''))})")
+    print("  Next      : Upload/sync gw_repl_bridge.json to your private Google Drive root.")
+    return 0
+
+
+def _cmd_install_cloudflared(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    cfg = load_config(cli_root=root)
+    print(f"Downloading official cloudflared binary into {cfg.bin_dir} ...")
+    dest = download_cloudflared_binary(cfg, proxy_url=args.proxy)
+    print(f"Installed cloudflared at: {dest}")
+    return 0
+
+
+def _cmd_setup_named_tunnel(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    cfg = load_config(cli_root=root)
+    print("Starting one-click Cloudflare Named Tunnel provisioning...")
+    print("If prompted in your browser, pick your Cloudflare domain and click 'Authorize'.")
+    res = auto_provision_named_tunnel(
+        cfg,
+        tunnel_name=args.name,
+        subdomain=args.subdomain,
+        explicit_hostname=args.hostname,
+    )
+    print(f"Provisioned fixed Named Tunnel: {res['rpc_url']}")
+    print(f"  ingress : {res['local_yml']}")
+    print(f"  bridge  : {res['bridge_export']}")
+    if (root / 'state.json').exists():
+        _send_control(root, 'tunnel_reconnect')
     return 0
 
 
@@ -118,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"gw-repl {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize workspace directories, config.toml, and dynamic SKILL.md")
+    p_init = sub.add_parser("init", help="Initialize workspace directories, config.toml, bridge.local.json, and SKILL.md")
     p_init.add_argument("--root", default=None, help="Target workspace root directory")
     p_init.add_argument("--python", default=None, help="Default Python executable for kernel")
     p_init.set_defaults(func=_cmd_init)
@@ -183,11 +302,36 @@ def build_parser() -> argparse.ArgumentParser:
         signal_name = cmd_name.replace("-", "_")
         p.set_defaults(func=lambda a, sig=signal_name: _send_control(resolve_root(a.root), sig))
 
+    p_tunnel = sub.add_parser("tunnel", help="Control Cloudflare Tunnel independently without restarting kernels")
+    p_tunnel.add_argument("action", choices=("start", "stop", "reconnect", "toggle", "status"))
+    p_tunnel.add_argument("--root", default=None, help="Workspace root directory")
+    p_tunnel.set_defaults(func=_cmd_tunnel)
+
+    p_export = sub.add_parser("export-bridge", help="Export client-only gw_repl_bridge.json for private Google Drive")
+    p_export.add_argument("--root", default=None, help="Workspace root directory")
+    p_export.add_argument("--out", default=None, help="Optional output path for gw_repl_bridge.json")
+    p_export.set_defaults(func=_cmd_export_bridge)
+
+    p_cf_dl = sub.add_parser("install-cloudflared", help="Download official cloudflared binary into <root>/bin/")
+    p_cf_dl.add_argument("--root", default=None, help="Workspace root directory")
+    p_cf_dl.add_argument("--proxy", default=None, help="Optional local proxy host:port (e.g. 127.0.0.1:7890)")
+    p_cf_dl.set_defaults(func=_cmd_install_cloudflared)
+
+    p_named = sub.add_parser(
+        "setup-named-tunnel",
+        help="One-click browser authorization to provision a fixed-domain Cloudflare Named Tunnel",
+    )
+    p_named.add_argument("--root", default=None, help="Workspace root directory")
+    p_named.add_argument("--name", default="gw-repl", help="Cloudflare Tunnel name (default: gw-repl)")
+    p_named.add_argument("--subdomain", default="gw-repl", help="Subdomain prefix (default: gw-repl)")
+    p_named.add_argument("--hostname", default=None, help="Optional explicit full hostname")
+    p_named.set_defaults(func=_cmd_setup_named_tunnel)
+
     p_status = sub.add_parser("status", help="Show current state.json snapshot")
     p_status.add_argument("--root", default=None, help="Workspace root directory")
     p_status.set_defaults(func=_cmd_status)
 
-    p_doctor = sub.add_parser("doctor", help="Diagnose Python path, optional deps, and worker liveness")
+    p_doctor = sub.add_parser("doctor", help="Diagnose Python path, optional deps, /rpc bridge, and Cloudflare tunnel")
     p_doctor.add_argument("--root", default=None, help="Workspace root directory")
     p_doctor.set_defaults(func=_cmd_doctor)
 

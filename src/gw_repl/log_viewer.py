@@ -19,9 +19,61 @@ STATUS_HEX: dict[str, str] = {
     "stopped": "#ef4444",
 }
 
-DEFAULT_FLYOUT_WIDTH = 700
-DEFAULT_FLYOUT_HEIGHT = 440
+TUNNEL_STATE_HEX: dict[str, str] = {
+    "online": "#22c55e",
+    "starting": "#f59e0b",
+    "reconnecting": "#f59e0b",
+    "error": "#ef4444",
+    "off": "#71717a",
+}
+
+DEFAULT_FLYOUT_WIDTH = 720
+DEFAULT_FLYOUT_HEIGHT = 460
 AUTO_HIDE_DEBOUNCE_SEC = 0.35
+
+
+def format_tunnel_banner(st: dict[str, Any], now_epoch: float | None = None) -> tuple[str, str, str, bool]:
+    """Return (badge_text, badge_color_hex, detail_text, tunnel_enabled) from a state.json dict."""
+    now = time.time() if now_epoch is None else now_epoch
+    tunnel = st.get("tunnel") if isinstance(st.get("tunnel"), dict) else {}
+    rpc = st.get("rpc") if isinstance(st.get("rpc"), dict) else {}
+
+    t_state = str(tunnel.get("state") or "off").lower()
+    enabled = bool(tunnel.get("enabled", False))
+    badge = f"● TUNNEL {t_state.upper()}"
+    color = TUNNEL_STATE_HEX.get(t_state, "#71717a")
+
+    parts: list[str] = []
+    pub = tunnel.get("rpc_url") or tunnel.get("public_url")
+    if pub:
+        parts.append(str(pub))
+    elif rpc.get("enabled") and rpc.get("listen_addr"):
+        parts.append(f"local http://{rpc['listen_addr']}/rpc")
+    else:
+        parts.append("bridge off")
+
+    relay_mode = tunnel.get("relay_mode")
+    if relay_mode and relay_mode != "off":
+        parts.append(str(relay_mode))
+
+    total_reqs = int(rpc.get("total_requests") or 0)
+    last_op = rpc.get("last_op")
+    last_code = rpc.get("last_status_code")
+    last_ep = rpc.get("last_request_epoch")
+    if total_reqs > 0 and last_op:
+        age_str = ""
+        if isinstance(last_ep, (int, float)) and last_ep > 0:
+            age = max(0, int(now - float(last_ep)))
+            age_str = f" {age}s ago"
+        parts.append(f"RPC #{total_reqs}: {last_code} {last_op}{age_str}")
+    elif rpc.get("enabled"):
+        parts.append("RPC: ready")
+
+    if t_state == "error" and tunnel.get("last_error"):
+        err_short = str(tunnel["last_error"])[:60]
+        parts.append(f"err: {err_short}")
+
+    return (badge, color, "  •  ".join(parts), enabled)
 
 
 def discover_log_sources(root_dir: Path) -> list[tuple[str, Path | None]]:
@@ -30,7 +82,9 @@ def discover_log_sources(root_dir: Path) -> list[tuple[str, Path | None]]:
     sources: list[tuple[str, Path | None]] = []
 
     sup_log = root / "logs" / "supervisor.log"
+    tun_log = root / "logs" / "tunnel.log"
     sources.append(("Supervisor Live Log", sup_log))
+    sources.append(("Tunnel & 7844 Relay Log", tun_log))
     sources.append(("Latest Task Output (auto)", None))
 
     outbox_dir = root / "outbox"
@@ -46,7 +100,7 @@ def discover_log_sources(root_dir: Path) -> list[tuple[str, Path | None]]:
     logs_dir = root / "logs"
     if logs_dir.exists():
         log_files = sorted(
-            [p for p in logs_dir.glob("*.log") if p.name != "supervisor.log"],
+            [p for p in logs_dir.glob("*.log") if p.name not in ("supervisor.log", "tunnel.log")],
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )[:15]
@@ -97,7 +151,6 @@ def get_work_area(screen_w: int, screen_h: int) -> tuple[int, int, int, int]:
                 ]
 
             rect = _RECT()
-            # SPI_GETWORKAREA = 0x0030
             if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
                 if rect.right > rect.left and rect.bottom > rect.top:
                     return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
@@ -152,7 +205,7 @@ def _force_foreground_win32(win: Any) -> None:
 
 
 class LogFlyoutApp:
-    """Pre-warmed instant tray flyout (or standalone window) for gw-repl live logs."""
+    """Pre-warmed instant tray flyout (or standalone window) for gw-repl live logs and Tunnel status."""
 
     def __init__(
         self,
@@ -178,6 +231,7 @@ class LogFlyoutApp:
         self._focus_out_job: str | None = None
         self._last_auto_hide_mono: float = 0.0
         self._drag_origin: tuple[int, int] | None = None
+        self._current_rpc_url: str = ""
         self._state_cache: dict[str, Any] = {"sources": [], "last_sig": None}
 
         win = tk.Tk()
@@ -191,7 +245,7 @@ class LogFlyoutApp:
             win.attributes("-topmost", True)
             self._position_bottom_right()
         else:
-            win.geometry("920x600")
+            win.geometry("940x620")
 
         style = ttk.Style(win)
         try:
@@ -200,17 +254,15 @@ class LogFlyoutApp:
             pass
         style.configure("Dark.TFrame", background="#18181b")
         style.configure("Dark.TLabel", background="#18181b", foreground="#e4e4e7", font=("Segoe UI", 9))
-        style.configure("Dark.TButton", background="#27272a", foreground="#f4f4f5", padding=(8, 3))
+        style.configure("Dark.TButton", background="#27272a", foreground="#f4f4f5", padding=(7, 2))
         style.map("Dark.TButton", background=[("active", "#3f3f46")])
-        style.configure("Pinned.TButton", background="#2563eb", foreground="#ffffff", padding=(8, 3))
+        style.configure("Pinned.TButton", background="#2563eb", foreground="#ffffff", padding=(7, 2))
         style.map("Pinned.TButton", background=[("active", "#1d4ed8")])
         style.configure("Dark.TCheckbutton", background="#18181b", foreground="#e4e4e7")
 
-        # 1px crisp border container in flyout mode
         container = tk.Frame(win, bg="#18181b")
         container.pack(fill=tk.BOTH, expand=True, padx=1 if flyout_mode else 0, pady=1 if flyout_mode else 0)
 
-        # Header bar (draggable in flyout mode)
         header = tk.Frame(container, bg="#1f1f23", padx=10, pady=6)
         header.pack(fill=tk.X)
 
@@ -254,6 +306,53 @@ class LogFlyoutApp:
                 w.bind("<ButtonPress-1>", self._on_drag_start)
                 w.bind("<B1-Motion>", self._on_drag_move)
 
+        # v0.4.0 Cloudflare Tunnel & /rpc Bridge live status strip (independent of kernel restart)
+        tunnel_bar = tk.Frame(container, bg="#121215", padx=10, pady=4)
+        tunnel_bar.pack(fill=tk.X)
+
+        self.tunnel_badge_var = tk.StringVar(value="● TUNNEL OFF")
+        self.tunnel_badge_lbl = tk.Label(
+            tunnel_bar,
+            textvariable=self.tunnel_badge_var,
+            bg="#121215",
+            fg="#71717a",
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.tunnel_badge_lbl.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.tunnel_detail_var = tk.StringVar(value="bridge off")
+        self.tunnel_detail_lbl = tk.Label(
+            tunnel_bar,
+            textvariable=self.tunnel_detail_var,
+            bg="#121215",
+            fg="#a1a1aa",
+            font=("Consolas", 8),
+            anchor="w",
+        )
+        self.tunnel_detail_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ttk.Button(
+            tunnel_bar,
+            text="Reconnect",
+            command=lambda: _send_control(self.root_dir, "tunnel_reconnect"),
+            style="Dark.TButton",
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        self.tunnel_toggle_text = tk.StringVar(value="Tunnel On")
+        ttk.Button(
+            tunnel_bar,
+            textvariable=self.tunnel_toggle_text,
+            command=lambda: _send_control(self.root_dir, "tunnel_toggle"),
+            style="Dark.TButton",
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        ttk.Button(
+            tunnel_bar,
+            text="Copy URL",
+            command=self._copy_rpc_url,
+            style="Dark.TButton",
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
         # Compact toolbar
         toolbar = ttk.Frame(container, style="Dark.TFrame", padding=(10, 6))
         toolbar.pack(fill=tk.X)
@@ -290,7 +389,6 @@ class LogFlyoutApp:
             style="Dark.TButton",
         ).pack(side=tk.RIGHT, padx=(4, 0))
 
-        # Log text body
         text_frame = ttk.Frame(container, style="Dark.TFrame", padding=(10, 0, 10, 6))
         text_frame.pack(fill=tk.BOTH, expand=True)
 
@@ -339,8 +437,6 @@ class LogFlyoutApp:
             self._refresh(force=True)
             self._schedule_refresh()
 
-    # -- Thread-safe control API (callable from pystray thread) --
-
     def request_toggle(self) -> None:
         self._cmd_queue.put("toggle")
 
@@ -353,7 +449,14 @@ class LogFlyoutApp:
     def request_quit(self) -> None:
         self._cmd_queue.put("quit")
 
-    # -- UI thread methods --
+    def _copy_rpc_url(self) -> None:
+        if not self._current_rpc_url:
+            return
+        try:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(self._current_rpc_url)
+        except Exception:
+            pass
 
     def _position_bottom_right(self) -> None:
         screen_w = self.win.winfo_screenwidth()
@@ -503,11 +606,25 @@ class LogFlyoutApp:
                 self.status_var.set(label)
                 self.status_lbl.configure(fg=STATUS_HEX.get(status, "#a1a1aa"))
                 self.pause_btn_text.set("Resume" if st.get("paused") else "Pause")
+
+                badge, t_color, detail, t_enabled = format_tunnel_banner(st)
+                self.tunnel_badge_var.set(badge)
+                self.tunnel_badge_lbl.configure(fg=t_color)
+                self.tunnel_detail_var.set(detail)
+                self.tunnel_toggle_text.set("Tunnel Off" if t_enabled else "Tunnel On")
+                tun_info = st.get("tunnel") if isinstance(st.get("tunnel"), dict) else {}
+                rpc_info = st.get("rpc") if isinstance(st.get("rpc"), dict) else {}
+                self._current_rpc_url = str(
+                    tun_info.get("rpc_url")
+                    or (f"http://{rpc_info['listen_addr']}/rpc" if rpc_info.get("listen_addr") else "")
+                )
             except Exception:
                 pass
         else:
             self.status_var.set("● OFFLINE")
             self.status_lbl.configure(fg="#ef4444")
+            self.tunnel_badge_var.set("● TUNNEL OFF")
+            self.tunnel_badge_lbl.configure(fg="#71717a")
 
         sources = discover_log_sources(self.root_dir)
         labels = [s[0] for s in sources]

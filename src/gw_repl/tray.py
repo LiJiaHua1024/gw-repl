@@ -46,11 +46,13 @@ def render_tray_icon(status: str = "idle", size: int = 64) -> Any:
     return img
 
 
-def compute_tray_signature(snapshot: dict[str, Any]) -> tuple[str, str | None, int]:
+def compute_tray_signature(snapshot: dict[str, Any]) -> tuple[str, str | None, int, str | None]:
     status = str(snapshot.get("status", "idle"))
     task = snapshot.get("current_task")
     active_jobs = sum(1 for j in snapshot.get("jobs", []) if j.get("status") == "running")
-    return (status, str(task) if task else None, active_jobs)
+    tun = snapshot.get("tunnel")
+    tun_state = str(tun.get("state")) if isinstance(tun, dict) and tun.get("state") else None
+    return (status, str(task) if task else None, active_jobs, tun_state)
 
 
 def _open_path(path: Path) -> None:
@@ -101,7 +103,6 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
     icon_cache = {s: render_tray_icon(s) for s in STATUS_COLORS}
     icon_ref: dict[str, Any] = {"icon": None, "last_sig": None, "last_status": "idle"}
 
-    # Pre-warm the instant flyout window on the main thread so left-click opens in <30ms.
     flyout: Any = None
     try:
         from gw_repl.log_viewer import LogFlyoutApp
@@ -115,16 +116,16 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
         if ic is None:
             return
         sig = compute_tray_signature(snapshot)
-        # Skip Win32 Shell_NotifyIcon updates on unchanged heartbeats, and NEVER call
-        # ic.update_menu() from this background thread (doing so freezes open Win32 popup menus).
         if sig == icon_ref["last_sig"]:
             return
         icon_ref["last_sig"] = sig
-        status, task, active_jobs = sig
+        status, task, active_jobs, tun_state = sig
         title = f"gw-repl [{status}]"
         if task:
             title += f" - {task}"
         title += f" | jobs: {active_jobs}"
+        if tun_state and tun_state != "off":
+            title += f" | cf: {tun_state}"
         try:
             ic.title = title[:120]
         except Exception:
@@ -146,11 +147,27 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
         running = sum(1 for j in snap.get("jobs", []) if j.get("status") == "running")
         return f"Status: {status} (jobs: {running})"
 
+    def _tunnel_info_label(_item: Any) -> str:
+        tsnap = supervisor.get_tunnel_snapshot()
+        st = tsnap.get("state", "off")
+        url = tsnap.get("rpc_url") or tsnap.get("public_url") or "local"
+        relay = tsnap.get("relay_mode") or "off"
+        return f"Tunnel: {st} ({relay}) - {url}"[:96]
+
+    def _tunnel_toggle_label(_item: Any) -> str:
+        return "Stop Cloudflare Tunnel" if supervisor.tunnel_manager.is_wanted() else "Start Cloudflare Tunnel"
+
     def _pause_label(_item: Any) -> str:
         return "Resume Queue" if supervisor.paused else "Pause Queue"
 
     def _toggle_pause(_ic: Any, _item: Any) -> None:
         supervisor.toggle_pause()
+
+    def _toggle_tunnel(_ic: Any, _item: Any) -> None:
+        supervisor.toggle_tunnel()
+
+    def _reconnect_tunnel(_ic: Any, _item: Any) -> None:
+        supervisor.reconnect_tunnel()
 
     def _restart_kernel(_ic: Any, _item: Any) -> None:
         supervisor.request_restart_kernel()
@@ -170,7 +187,11 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
     menu = pystray.Menu(
         pystray.MenuItem("Toggle Live Logs", _view_logs, default=True),
         pystray.MenuItem(_status_label, None, enabled=False),
+        pystray.MenuItem(_tunnel_info_label, None, enabled=False),
         pystray.MenuItem(f"Root: {cfg.root_dir}", None, enabled=False),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(_tunnel_toggle_label, _toggle_tunnel),
+        pystray.MenuItem("Reconnect Cloudflare Tunnel", _reconnect_tunnel),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(_pause_label, _toggle_pause),
         pystray.MenuItem("Restart Kernel", _restart_kernel),
