@@ -1,6 +1,6 @@
 # gw-repl
 
-Persistent local Python REPL runtime and background CLI/agent orchestrator driven by an atomic file queue (`inbox/` -> `running/` -> `outbox/` + `done/`), with multi-session parallel isolated kernel subprocesses, hard-timeout auto-recovery, per-project virtual environment switching, rich synchronous wait primitives (`--any`, `--all`, `--job`, `--match`), a Windows system tray UI, and a built-in live log viewer.
+Persistent local Python REPL runtime and background CLI/agent orchestrator driven by an atomic file queue (`inbox/` -> `running/` -> `outbox/` + `done/`), with multi-session parallel isolated kernel subprocesses, hard-timeout auto-recovery, per-project virtual environment switching, rich synchronous wait primitives (`--any`, `--all`, `--job`, `--match`), a pre-warmed Windows system tray flyout UI, and a built-in **proxy-relayed Cloudflare Tunnel + HTTPS `/rpc` remote bridge** (v0.4.0).
 
 ## AI-Guided Setup (For Gemini Work / AI Assistants)
 
@@ -8,11 +8,9 @@ Persistent local Python REPL runtime and background CLI/agent orchestrator drive
 >
 > 1. **Choose a permanent, non-cloud-synced local folder**: Ask the user to pick a **fixed local folder** outside OneDrive/Dropbox/iCloud (for example `D:\gw-repl` or `C:\gw-repl`) and explicitly remind them **not to move this folder later**, because folder permissions and the generated Skill bind to this exact path.
 > 2. **Download & authorize**: Guide the user to clone or unzip this repository into that folder, then connect (grant access to) that folder in Gemini Work (desktop client).
-> 3. **One-click install**: Ask the user to double-click **`setup.bat`** inside that folder (Windows). It automatically skips the Microsoft Store `WindowsApps` Python stub, installs `gw-repl[tray]`, runs `gw-repl init` to generate `config.toml` and a path-bound `skills/gw-repl/SKILL.md`, runs `gw-repl doctor`, and offers to launch the system tray.
-> 4. **Auto-install the Skill**: Read the newly generated `<chosen_root>\skills\gw-repl\SKILL.md` and save it directly into the user's Skills library so future conversations automatically know the user's exact path and protocol with zero manual copying.
-> 5. **Live smoke check**: Once the user confirms `gw-repl` is running in the tray (green icon), check `<chosen_root>\state.json`, submit a quick ping task to `<chosen_root>\inbox\` ending with `# __GW_REPL_EOF__`, and verify with `gw-repl wait`.
-
-> **Desktop-only note**: Local folder queues work while the desktop client is connected. Switching to a mobile device disconnects local folder access until you return to the desktop client.
+> 3. **One-click install**: Ask the user to double-click **`setup.bat`** inside that folder (Windows). It automatically skips the Microsoft Store `WindowsApps` Python stub, installs `gw-repl[tray]`, runs `gw-repl init` to generate `config.toml`, untracked `bridge.local.json`, and a path-bound `skills/gw-repl/SKILL.md`, runs `gw-repl doctor`, and offers to launch the system tray.
+> 4. **Auto-install the Skill**: Read the newly generated `<chosen_root>\skills\gw-repl\SKILL.md` and save it directly into the user's Skills library so future conversations automatically support both direct `client:*` file queues and remote HTTPS `/rpc` fallback.
+> 5. **Optional Remote HTTPS Bridge (Mobile / Subagents / Compacted Sessions)**: Have the user fill their Cloudflare Tunnel token / hostname and local proxy port in `<chosen_root>\bridge.local.json` (never committed to git), run `gw-repl export-bridge`, and upload the generated `gw_repl_bridge.json` to their private Google Drive.
 
 ## Manual Installation
 
@@ -27,28 +25,39 @@ py -3 -m pip install -e .
 ## Quick Start
 
 ```powershell
-# 1. Initialize workspace (creates config.toml, queue dirs, and path-bound SKILL.md)
+# 1. Initialize workspace (creates config.toml, untracked bridge.local.json, queue dirs, and SKILL.md)
 gw-repl init --root D:\gw-repl
 
-# 2. Check environment, OneDrive warnings & optional dependencies
+# 2. Check environment, OneDrive warnings, 7844 proxy relay & optional dependencies
 gw-repl doctor --root D:\gw-repl
 
-# 3. Launch in Windows system tray (no console window; click icon for Live Log Viewer)
+# 3. Launch in Windows system tray (no console window; left-click icon for instant Flyout)
 gw-repl tray --root D:\gw-repl
 # or double-click start_tray.bat
 
 # Or launch in console mode:
 gw-repl start --root D:\gw-repl
-# or double-click start.bat
 ```
 
-## Root Directory Resolution
+## Remote HTTPS `/rpc` Bridge & Anti-Drop 7844 Proxy Relay (v0.4.0)
 
-`gw-repl` never hardcodes a workspace path. It resolves the root in this order:
-1. `--root <path>` CLI argument
-2. `GW_REPL_ROOT` environment variable
-3. Current working directory if it contains `config.toml` or `worker.py`
-4. `~/.gw-repl`
+- **Anti-Drop Cloudflare Tunnel Transport**: On Windows without a global TUN adapter, `cloudflared` defaults to UDP `7844` QUIC and ignores `HTTP_PROXY` on edge control channels. `gw-repl` auto-detects active TUN interfaces vs. local HTTP/SOCKS5 proxies (`WinInet`, env vars, or `proxy_url` in `bridge.local.json`), spins up a loopback TCP relay tunneling `region1.v2.argotunnel.com:7844` and `region2.v2.argotunnel.com:7844` via `HTTP CONNECT` / `SOCKS5`, and launches `cloudflared` windowlessly (`--protocol http2 --edge 127.0.0.1:<port> --no-autoupdate`) with exponential-backoff reconnect.
+- **High-Concurrency Loopback `/rpc` Server**: Listens strictly on `127.0.0.1:<rpc_port>`, enforces constant-time Bearer token comparison (plus optional Cloudflare Access Service Token headers) and canonical `realpath` `allowed_roots` directory fencing, supports multi-session batch execution and synchronous waits clamped to `<= 45s` (`TIMEOUT_STILL_RUNNING` continuation or NDJSON heartbeat streaming) to prevent Cloudflare HTTP `524` timeouts.
+- **Zero Secrets in Git**: All tokens and domains live strictly in untracked `bridge.local.json` and client-only `gw_repl_bridge.json` (for private Google Drive sync).
+
+```powershell
+# Download official cloudflared binary into <root>\bin\cloudflared.exe
+gw-repl install-cloudflared --root D:\gw-repl --proxy 127.0.0.1:7890
+
+# Control Cloudflare Tunnel live without restarting Python session kernels
+gw-repl tunnel status --root D:\gw-repl
+gw-repl tunnel start --root D:\gw-repl
+gw-repl tunnel reconnect --root D:\gw-repl
+gw-repl tunnel stop --root D:\gw-repl
+
+# Export client-only gw_repl_bridge.json (excludes tunnel_token) for private Google Drive
+gw-repl export-bridge --root D:\gw-repl
+```
 
 ## File-Queue Protocol & Header Directives
 
@@ -62,15 +71,9 @@ gw-repl start --root D:\gw-repl
    - `# gw-repl: python=C:\path\to\.venv\Scripts\python.exe` — switch that session's isolated kernel to a project's virtual environment before running.
 2. Wait synchronously (zero-waste early return, 50ms polling):
    ```powershell
-   # Single task
    gw-repl wait <task_id> --root <root> --timeout 60
-
-   # Multi-task race (returns as soon as any completes) or barrier (all)
    gw-repl wait --any <id1> <id2> --root <root> --timeout 60
    gw-repl wait --all <id1> <id2> --root <root> --timeout 120
-
-   # Wait for a spawned background job to finish, match a regex, or emit new output
-   gw-repl wait --job <job_id> --root <root> --timeout 60
    gw-repl wait --job <job_id> --match "READY|PASSED|FAILED" --root <root> --timeout 30
    gw-repl wait --job <job_id> --until-output --root <root> --timeout 30
    ```
@@ -88,6 +91,7 @@ gw-repl start --root D:\gw-repl
 ```powershell
 gw-repl logs --root <root>
 gw-repl status --root <root>
+gw-repl doctor --root <root>
 gw-repl pause --root <root>
 gw-repl resume --root <root>
 gw-repl restart-kernel --root <root>

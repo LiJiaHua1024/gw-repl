@@ -18,40 +18,41 @@ def render_skill_markdown(
 
     return f"""---
 name: gw-repl
-description: Execute local Python REPL code, run test suites, or orchestrate background CLI jobs and coding agents on the user's PC through the persistent {root_str} file-queue runtime. Use whenever the user asks to use gw-repl, run local tests or commands via the REPL runtime, inspect or manage gw-repl background jobs, or execute stateful local Python tasks.
-allowed-tools: client
+description: Execute local Python REPL code, run test suites, or orchestrate background CLI jobs and coding agents on the user's PC through the persistent {root_str} multi-session runtime (via local client:* file queue or remote HTTPS /rpc bridge). Use whenever the user asks to use gw-repl, run local tests or commands via the REPL runtime, inspect or manage gw-repl background jobs, or execute stateful local Python tasks.
 ---
 
 # gw-repl
 
-Use the persistent local Python REPL runtime at `{root_str}` to execute stateful Python code, run shell commands, and manage long-running background jobs or CLI agents via an atomic file queue and synchronous waiter.
+Use the persistent local Python REPL runtime at `{root_str}` to execute stateful Python code across isolated parallel sessions, run shell commands, and manage long-running background jobs or CLI agents.
 
-## When to Use
+## Channel Selection
 
-- The user asks to run code, tests, builds, or local workflows through `gw-repl`.
-- A task benefits from persistent Python memory state across turns or non-blocking background job orchestration.
-- The user asks to check status, read logs, or terminate background jobs managed by `gw-repl`.
-- Only works while the user's desktop client is connected (mobile sessions cannot directly access local folders).
+1. **Direct Local File Queue (`client:*` available)**:
+   - Use when desktop `client:*` file and command tools are active in the current session.
+2. **Remote `/rpc` Bridge (`client:*` unavailable — mobile, subagents, or compacted sessions)**:
+   - Load `system:drive-find` via `lookup_skills`, locate the user's `gw_repl_bridge.json` in Google Drive, read the configured `rpc_url` and `rpc_token`, and send JSON `POST` requests to `/rpc` with `Authorization: Bearer <rpc_token>` (plus optional `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers if configured) and the standard `Google-Agent` `User-Agent` header.
+   - Supported JSON `POST /rpc` payloads:
+     - Status snapshot: `{{"op": "status"}}`
+     - Single or multi-session execution: `{{"op": "exec", "session": "default", "code": "...", "wait": true, "wait_timeout_sec": 45}}` or batch `{{"op": "exec", "tasks": [{{"session": "s1", "code": "..."}}, {{"session": "s2", "code": "..."}}], "wait": true, "wait_mode": "all", "wait_timeout_sec": 45}}`
+     - Continuation / job wait (single call clamped to `<= 45s`; re-issue `op: "wait"` with `pending_tasks` whenever `status` is `"TIMEOUT_STILL_RUNNING"`): `{{"op": "wait", "task_ids": ["..."], "mode": "all", "timeout_sec": 45}}` or `{{"op": "wait", "job_id": "<id>", "match": "READY|PASSED", "until_output": true, "timeout_sec": 45}}`
+     - Scoped file operations (restricted to `allowed_roots`): `{{"op": "fs_read", "path": "...", "offset": 0, "max_bytes": 524288}}`, `{{"op": "fs_write", "path": "...", "content": "..."}}`, and `{{"op": "fs_list", "path": "."}}`
 
-## Core Workflow
+## Local File-Queue Workflow (`client:*`)
 
-1. Check worker liveness before submitting a task by reading `{root_str}\\state.json`. Confirm `heartbeat_epoch` is recent (within ~12 seconds) and `status` is not `stopped`. If missing or stale, ask the user to start `gw-repl tray` (or `start_tray.bat` / `start.bat`).
-
-2. Pick a unique `task_id` using the format `YYYYMMDD_HHMMSS_<short_slug>` (letters, digits, underscores only). Never reuse an existing `task_id`.
-
-3. Write the Python payload to `{root_str}\\inbox\\<task_id>.py`. The **last non-empty line** of the file MUST be exactly:
+1. Check worker liveness by reading `{root_str}\\state.json`. Confirm `heartbeat_epoch` is recent (within ~12 seconds) and `status` is not `stopped`. If missing or stale, ask the user to start `gw-repl tray` (or `start_tray.bat`).
+2. Pick a unique `task_id` using `YYYYMMDD_HHMMSS_<short_slug>` (never reuse).
+3. Write the Python payload to `{root_str}\\inbox\\<task_id>.py`. The **last non-empty line** MUST be:
 
 ```python
 {sentinel}
 ```
 
 Optional header directives at the top of the file:
+- `# gw-repl: session=<name>` - Route to an isolated parallel session kernel (independent variables, `cwd`, `.venv`, and background jobs).
+- `# gw-repl: timeout=120` - Override per-task hard timeout in seconds.
+- `# gw-repl: python=C:\\path\\to\\project\\.venv\\Scripts\\python.exe` - Switch that session's isolated kernel subprocess to a project virtual environment.
 
-- `# gw-repl: session=<name>` - Route this task to an isolated parallel session kernel (independent variables, `cwd`, `.venv`, and background jobs). Use a session name per chat or project when running multiple concurrent Gemini sessions.
-- `# gw-repl: timeout=120` - Override per-task hard timeout in seconds (supervisor kills and respawns that session's kernel if exceeded).
-- `# gw-repl: python=C:\\path\\to\\project\\.venv\\Scripts\\python.exe` - Switch that session's isolated kernel subprocess to a project-specific virtual environment before running.
-
-4. Wait synchronously using local `gw-repl wait` via `client:run_command` (set `WaitMsBeforeAsync=10000`). **Never use cloud sandbox `sleep` loops to poll `outbox/` or `logs/`**, because blind `sleep` wastes time and may trigger cloud approval prompts, while `gw-repl wait` exits within 50ms of completion:
+4. Wait synchronously using local `gw-repl wait` via `client:run_command` (`WaitMsBeforeAsync=10000`). Avoid `sleep` polling loops:
 
 ```powershell
 {wait_cmd}
@@ -59,40 +60,23 @@ Optional header directives at the top of the file:
 
 (Or directly via script: `{fallback_wait}`)
 
-Additional local wait modes (all zero-waste early-return):
+Additional local wait modes:
+- Multi-task race or barrier: `gw-repl wait --any <id1> <id2> --root "{root_str}" --timeout 60` or `--all`
+- Background job wait: `gw-repl wait --job <job_id> --match "READY|PASSED|FAILED" --root "{root_str}" --timeout 30` (or `--until-output`)
 
-- Multi-task race (returns as soon as any task finishes): `gw-repl wait --any <id1> <id2> --root "{root_str}" --timeout 60`
-- Multi-task barrier (waits for all tasks): `gw-repl wait --all <id1> <id2> --root "{root_str}" --timeout 120`
-- Wait for a background `spawn()` job to finish: `gw-repl wait --job <job_id> --root "{root_str}" --timeout 60`
-- Wait for a background job log to match regex or emit new output: `gw-repl wait --job <job_id> --match "READY|PASSED|FAILED" --root "{root_str}" --timeout 30` (or `--until-output`)
-
-If `client:run_command` backgrounds `gw-repl wait` after 10 seconds, immediately call `client:command_status` with `WaitDurationSeconds=45`. It returns early the instant `gw-repl wait` exits.
-
-5. Interpret the output and exit code:
-
-- Exit code `0` (`STATUS: OK`, `STATUS: JOB_DONE`, `STATUS: MATCHED`, or `STATUS: NEW_OUTPUT`): Succeeded.
-- Exit code `1` (`STATUS: ERROR`, `STATUS: TIMEOUT_KILLED`, or `STATUS: JOB_FAILED`): Inspect `TRACEBACK` or log tail and fix or retry with a new `task_id`.
-- Exit code `2` (`STATUS: TIMEOUT_STILL_RUNNING`): Still executing; call `gw-repl wait` again or inspect active jobs.
-- Exit code `3` (`STATUS: WORKER_OFFLINE`): Ask the user to launch `gw-repl tray` or `start_tray.bat`.
+5. Exit codes:
+- `0` (`STATUS: OK`, `JOB_DONE`, `MATCHED`, `NEW_OUTPUT`): Succeeded.
+- `1` (`STATUS: ERROR`, `TIMEOUT_KILLED`, `JOB_FAILED`): Inspect `TRACEBACK` or log tail.
+- `2` (`STATUS: TIMEOUT_STILL_RUNNING`): Still executing; call `gw-repl wait` again.
+- `3` (`STATUS: WORKER_OFFLINE`): Ask the user to launch `gw-repl tray`.
 
 ## Pre-injected REPL Helpers
 
-These helpers are always available in each session's REPL global namespace without importing:
-
-- `sh(cmd, cwd=None, timeout=60)` - Run a short synchronous shell command and return `ShResult(code, stdout, stderr, elapsed)`. Keep `sh()` for fast commands (under 25 seconds).
-- `spawn(name, cmd, cwd=None, pty=False)` - Launch a long-running command, test suite, or interactive CLI agent (`pty=True`) in the background. Streams output to `{root_str}\\logs\\<job_id>.log` and returns `job_id`.
-- `send(job_id, text)` - Send stdin or interactive input (include `\\n` to submit) to a running background job.
-- `jobs()` - Return a list of all spawned background jobs in this session with `id`, `status`, `pid`, `exit_code`, `elapsed_sec`, and `log_path`.
-- `tail(job_id, lines=50, since_last=False)` - Return the last `N` lines of a job log, or only newly appended bytes when `since_last=True`.
-- `kill(job_id)` - Force-terminate a background job's process tree.
-- `cd(path)` / `cwd()` - Change or inspect this session's working directory.
-- `reset()` - Clear user-defined variables in this session's namespace while keeping running background jobs alive.
-
-## Gotchas
-
-- Never run long-running commands (over 30 seconds) synchronously inside `sh()`. Use `spawn()` and then `gw-repl wait --job <job_id>` (or `--match`) so the session kernel stays responsive.
-- If `outbox/<task_id>.out.txt` reports `FULL_LOG: ...`, the output exceeded the inline limit and was truncated. Read the full log path directly if you need the middle lines.
-- Always append `{sentinel}` as the very last non-empty line, or the file will sit unprocessed in `inbox/`.
+- `sh(cmd, cwd=None, timeout=60)` - Run a short synchronous shell command (`< 25s`) and return `ShResult(code, stdout, stderr, elapsed)`.
+- `spawn(name, cmd, cwd=None, pty=False)` - Launch a long-running command, test suite, or interactive CLI agent (`pty=True`) in the background, streaming to `{root_str}\\logs\\<job_id>.log`.
+- `send(job_id, text)` - Send stdin / interactive input (include `\\n` to submit) to a running job.
+- `jobs()` / `tail(job_id, lines=50, since_last=False)` / `kill(job_id)` - Inspect jobs, read incremental logs, or terminate process tree.
+- `cd(path)` / `cwd()` / `reset()` - Manage session working directory or clear user variables while keeping jobs alive.
 """
 
 
