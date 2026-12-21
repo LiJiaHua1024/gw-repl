@@ -1,12 +1,17 @@
-# Runtime queues, local config, generated skill & logs
+# Runtime queues, local config, bridge secrets, generated skill & logs
 inbox/
 running/
 outbox/
 done/
 logs/
+bin/
 state.json
 control.json
 config.toml
+bridge.local.json
+gw_repl_bridge.json
+cloudflared.local.yml
+*.secret.json
 skills/gw-repl/SKILL.md
 
 # Python build & caches
