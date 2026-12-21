@@ -167,7 +167,7 @@ def parse_outbox_text(raw: str) -> dict[str, Any]:
     current_sec: str | None = None
     for line in lines[idx:]:
         stripped = line.strip()
-        if stripped.startswith("=== ") and stripped.endswith(" ==="):
+        if stripped in ("=== STDOUT ===", "=== STDERR ===", "=== RESULT ===", "=== TRACEBACK ==="):
             current_sec = stripped[4:-4].strip().lower()
             sections[current_sec] = []
         elif current_sec is not None:
