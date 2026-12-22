@@ -14,7 +14,7 @@
 
 > **给云端 AI 助手（Gemini Work 等）装上一个「零弹窗、持久化、可并发」的本地 Python PTC 运行时与后台任务编排引擎。**
 
-`gw-repl` 在你的 Windows 电脑本地常驻一个多会话隔离的 Python 内核集群，并通过 **三层零弹窗传输通道**（本地原子文件队列 → **第一方（1P）Google Drive API 消息总线** → 防掉线 Cloudflare Tunnel HTTPS `/rpc`）与 AI 助手通信。它内置 MiniMax 风格的 **Programmatic Tool Calling (PTC)** 代码库与并发原语、行级头尾智能摘要、每会话独立 `.venv` 切换、硬超时自愈机制，以及一个零黑框弹窗的 Windows 系统托盘极速浮窗。
+`gw-repl` 在你的 Windows 电脑本地常驻一个多会话隔离的 Python 内核集群，并通过 **三层零弹窗传输通道**（本地原子文件队列 → **第一方（1P）Google Drive API 消息总线** → 防掉线 Cloudflare Tunnel HTTPS `/rpc`）与 AI 助手通信。它最初为 **Gemini Work** 打造（同样兼容各类支持本地目录、Google Drive 或 HTTP 调用的 AI 助手与外部 Agent），内置原生 **Programmatic Tool Calling (PTC，程序化工具调用)** 代码库与并发原语、行级头尾智能摘要、每会话独立 `.venv` 切换、硬超时自愈机制，以及一个零黑框弹窗的 Windows 系统托盘极速浮窗。
 
 ---
 
@@ -77,16 +77,18 @@ flowchart LR
 - **就算开了 Auto-Allow（自动批准）为什么还是慢？**
   每次触发审批流，哪怕借助自动批准，依然必须走完「生成确认卡片 → 前端弹窗渲染 → 等待批准信号回传 → 恢复执行」的完整链路。对于需要连续读写、搜索、跑测试的研发任务，单次调用的审批往返耗时远高于执行本身，整体体验非常拖沓。
 - **文件队列 + 1P Drive 总线的真正优势**：
-  - **Tier 1（本地原子文件队列）**：AI 助手只对已授权目录执行纯文件读写（写 `inbox/*.py`、读 `outbox/*.out.txt`），完全不触发终端命令审批流，零弹窗且单次往返仅 **~0.1–0.5 秒**。
-  - **Tier 2（1P Google Drive 消息总线）**：当桌面端断开（手机端、网页端或长对话压缩后），AI 全程停留在**第一方官方 Google Drive 工具**里读写 `.gw-repl-bus/` 的请求/响应 JSON，不碰任何外部 HTTP/RPC 接口，同样 **0 弹窗**。虽然底层多了一步文件落盘与轮询，但省掉了每次外部调用的审批弹窗卡顿——**配合 PTC 把十几步操作压缩成 1 次脚本执行，实际端到端效率远高于「直连命令/RPC + 反复审批（哪怕开自动批准）」，而且真正支持无人值守。**
+  - **坦诚的性能权衡（为什么实际用起来反而更快）**：单看底层通信，基于文件的队列与消息总线确实不可能比「无任何拦截的裸进程直连」更快，毕竟多了一层文件落盘与轮询。但**跟当前云端 AI 助手实际能用的其他方案（直连终端命令 / 第三方 MCP / 外网 RPC）相比，它反而明显更快、更稳**：
+    - **Tier 1（本地原子文件队列）**：AI 只对已授权目录做纯文件读写（写 `inbox/*.py`、读 `outbox/*.out.txt`），彻底绕过终端命令审批流，**0 弹窗**且单次往返仅 **~0.1–0.5 秒**。
+    - **Tier 2（1P Google Drive 消息总线）**：当桌面端断开（手机端、网页端，或长对话触发上下文压缩导致桌面连接临时中断）时，AI 全程停留在**第一方官方 Google Drive 工具**内读写 `.gw-repl-bus/` 的请求/响应 JSON，不碰外部 HTTP/RPC，同样 **0 弹窗**。
+    - 再叠加 **PTC 把十几轮工具调用合并为 1 次本地 Python 并发执行**，实际端到端研发效率远高于「直连命令/RPC + 反复审批（哪怕开自动批准）」，并且真正做到无人值守。
   - **Tier 3（Cloudflare Tunnel HTTPS `/rpc`）**：留给不受上述审批流限制的外部 Agent、Linux 服务器或自有脚本直接高速调用。
 
 ---
 
 ## 核心特性
 
-### 1. MiniMax 风格原生 Python PTC 运行时
-每个隔离会话内核启动时都会自动预注入全套结构化原语（顶层函数与 `tools.*` 双入口），零核心第三方依赖：
+### 1. 原生 Python PTC（程序化工具调用）运行时
+所谓 **PTC（Programmatic Tool Calling）**，核心思路是让 AI 不必把 10 次搜索、读文件、过滤拆成 10 轮工具调用往返，而是写一段简短的 Python 脚本在本地一次执行、并发消化，只把提炼后的结果返回给模型。每个隔离会话内核启动时都会自动预注入全套原语（顶层函数与 `tools.*` 双入口），零核心第三方依赖：
 - **并发与代码库探测**：`batch_read()`（多线程并发读多文件，保序、总字符预算截断、单文件容错）、`parallel()`（通用并发映射）、`tree()`、`find()`、`grep()`（优先调用 `ripgrep`，自动降级纯 Python）、`outline()`（AST/正则符号大纲）。
 - **安全编辑与智能摘要**：`read()`（带行号切片读取）、`edit()`（唯一匹配原子替换并输出 unified diff，支持 `dry_run`）、`write()`（原子写入）、`digest()`（行级头尾截断 + 精确省略行数/字符统计 + 下一步 `read()` 提示）。
 - **会话持久化状态与脚本库**：`store()` / `load()` 支持内存与 `.ptc_store/` JSON 落盘；`save_script()` / `run_script()` 将常用巡检或构建脚本沉淀到 `scripts/` 反复调用。
@@ -103,7 +105,7 @@ flowchart LR
 - 预热式深色主题托盘浮窗，左键单击托盘图标瞬间展开，实时显示运行状态、`RPC` / `TUNNEL` / `DriveBus` 在线状态与滚动日志，支持一键 **Restart Kernel**、**Pause / Resume** 与窗口置顶（Pin）。
 
 ### 5. 防掉线 7844 代理中继与零密钥入库
-- 自动检测系统 TUN 网卡或本地 HTTP/SOCKS5 代理（WinInet / 环境变量 / `bridge.local.json`），在回环端口建立 `region1/region2.v2.argotunnel.com:7844` 中继并强制 `--protocol http2`，彻底解决代理环境下 `cloudflared` 反复断连。
+- `cloudflared` 默认通过 UDP 7844 端口连接 Cloudflare 边缘节点且在代理环境下常忽略 `HTTP_PROXY`。`gw-repl` 会自动检测系统 TUN 网卡或本地 HTTP/SOCKS5 代理（WinInet / 环境变量 / `bridge.local.json`），在回环端口自动架起 `region1/region2.v2.argotunnel.com:7844` 转发中继并强制 `--protocol http2`，彻底解决代理环境下隧道反复掉线的问题。
 - 所有 Token、OAuth 凭据与私人域名严格保存在 `.gitignore` 忽略的本地文件（`bridge.local.json`、`drive_bus.local.json`、`cloudflared.local.yml`、`gw_repl_bridge.json`），绝不进入 Git 历史。
 
 ---
@@ -191,7 +193,7 @@ print(batch.to_text())
 
 ## 文件队列协议与头部指令
 
-向 `<root>/inbox/<task_id>.py` 写入任意 Python 脚本，**最后一行非空行**必须严格为哨兵标记：
+向 `<root>/inbox/<task_id>.py` 写入任意 Python 脚本，**最后一行非空行**必须严格为结束哨兵标记（用于原子提交保护，防止脚本还没写完就被后台轮询提前读走）：
 
 ```python
 # __GW_REPL_EOF__
@@ -270,7 +272,7 @@ gw-repl/
 ├── skills/gw-repl/
 │   └── SKILL.example.md       # Agent Skill 模板（init 自动生成路径绑定版 SKILL.md）
 ├── src/gw_repl/
-│   ├── ptc.py                 # MiniMax 风格 PTC 原语、batch_read/parallel、store/scripts、digest
+│   ├── ptc.py                 # 原生 PTC 原语、batch_read/parallel、store/scripts、digest
 │   ├── kernel.py              # 会话内核与原语注入
 │   ├── kernel_proc.py         # 隔离内核子进程主循环
 │   ├── supervisor.py          # 多会话调度、硬超时强杀自愈与总线整合

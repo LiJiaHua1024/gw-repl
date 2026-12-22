@@ -14,7 +14,7 @@
 
 > **A zero-popup, persistent, multi-session local Python Programmatic Tool Calling (PTC) runtime and background CLI/agent orchestrator for cloud AI assistants (such as Gemini Work).**
 
-`gw-repl` keeps an isolated cluster of persistent Python kernels running on your Windows PC and connects them to AI assistants over a **3-tier zero-popup transport** (local atomic file queue → **First-Party (1P) Google Drive API Message Bus** → anti-drop Cloudflare Tunnel HTTPS `/rpc`). It ships with MiniMax-style PTC codebase and concurrency primitives, line-aware head+tail output digestion, per-session `.venv` switching, hard-timeout auto-recovery, and a pre-warmed windowless Windows system tray flyout UI.
+`gw-repl` keeps an isolated cluster of persistent Python kernels running on your Windows PC and connects them to AI assistants over a **3-tier zero-popup transport** (local atomic file queue → **First-Party (1P) Google Drive API Message Bus** → anti-drop Cloudflare Tunnel HTTPS `/rpc`). Originally built for **Gemini Work** (and compatible with any AI assistant or external agent that can access local folders, Google Drive, or HTTP), it ships with native **Programmatic Tool Calling (PTC)** codebase and concurrency primitives, line-aware head+tail output digestion, per-session `.venv` switching, hard-timeout auto-recovery, and a pre-warmed windowless Windows system tray flyout UI.
 
 ---
 
@@ -77,16 +77,18 @@ This design comes directly from real-world testing against cloud AI assistant se
 - **Why it is still slow even with Auto-Allow enabled:**
   Every approval-gated tool call—even when paired with auto-approval—still pays the full round-trip of generating a confirmation card, rendering the UI prompt, waiting for approval dispatch, and resuming execution. Across a multi-step coding or debugging loop, that approval overhead dominates wall-clock time and breaks flow.
 - **Why File Queues + 1P Drive Bus win in practice:**
-  - **Tier 1 (Local Atomic File Queue)**: The assistant only performs plain file reads/writes inside the authorized workspace (`inbox/*.py` → `outbox/*.out.txt`), bypassing shell-approval gates completely with **0 popups** and **~0.1–0.5s** round-trip latency.
-  - **Tier 2 (1P Google Drive Bus)**: When the desktop client is detached (mobile, web, or after context compaction), the assistant stays strictly inside **first-party Google Drive tools** (`.gw-repl-bus/req_*.json` → `res_*.json`) with **0 popups**. Even though file-based polling adds a small transport hop compared to raw RPC, eliminating approval round-trips—and pairing it with **PTC** to collapse 10+ tool calls into 1 Python script—makes real-world end-to-end execution **faster, smoother, and genuinely unattended** than direct RPC/MCP behind approval prompts (even with auto-allow).
+  - **An honest performance trade-off (why it wins in real use)**: Purely at the transport layer, a file queue or Drive bus obviously adds a file-write/poll hop compared to an unrestricted raw process call. Yet **compared against the alternatives actually available inside cloud AI assistants (direct shell, third-party MCP, or outbound RPC), it is dramatically faster and smoother in practice**:
+    - **Tier 1 (Local Atomic File Queue)**: The assistant only performs plain file reads/writes inside the authorized workspace (`inbox/*.py` → `outbox/*.out.txt`), bypassing shell-approval gates completely with **0 popups** and **~0.1–0.5s** round-trip latency.
+    - **Tier 2 (1P Google Drive Bus)**: When the desktop client is detached (mobile, web, or when long-chat context compaction temporarily drops desktop tools), the assistant stays strictly inside **first-party Google Drive tools** (`.gw-repl-bus/req_*.json` → `res_*.json`) with **0 popups**.
+    - Combined with **PTC** collapsing 10+ tool calls into 1 concurrent local Python execution, real-world end-to-end throughput beats approval-gated direct RPC/MCP (even with auto-allow) and enables genuinely unattended runs.
   - **Tier 3 (Cloudflare Tunnel HTTPS `/rpc`)**: Provided for external agents, Linux servers, and custom scripts that are not gated by interactive confirmation prompts and want raw low-latency HTTP.
 
 ---
 
 ## Key Features
 
-### 1. MiniMax-Style Native Python PTC Runtime
-Every isolated session kernel pre-injects structured codebase, concurrency, storage, and script primitives (both top-level and under `tools.*`) with zero core third-party dependencies:
+### 1. Native Python PTC (Programmatic Tool Calling) Runtime
+With **Programmatic Tool Calling (PTC)**, instead of burning 10+ separate tool round-trips that flood the model context with raw output, the assistant runs one short Python script locally to search, read concurrently, filter, and return only the distilled result. Every isolated session kernel pre-injects structured primitives (both top-level and under `tools.*`) with zero core third-party dependencies:
 - **Concurrency & Codebase Exploration**: `batch_read()` (multi-threaded order-preserving multi-file reader with total character budget truncation and per-file error isolation), `parallel()` (general concurrent mapper), `tree()`, `find()`, `grep()` (`ripgrep` with automatic pure-Python fallback), and `outline()` (AST/regex symbol outline).
 - **Safe Editing & Output Digestion**: `read()` (bounded numbered slices), `edit()` (atomic unique-match replacement returning unified diff, with `dry_run`), `write()` (atomic write), and `digest()` (line-aware head+tail truncation with exact omitted line/char counts and actionable `read(...)` hints).
 - **Persistent Session Store & Script Library**: `store()` / `load()` with optional JSON persistence in `.ptc_store/`; `save_script()` / `run_script()` under `scripts/` for reusable workflows.
@@ -103,7 +105,7 @@ Every isolated session kernel pre-injects structured codebase, concurrency, stor
 - Dark-themed tray flyout that opens instantly on left-click, displaying live Supervisor logs, `RPC` / `TUNNEL` / `DriveBus` status, and one-click **Restart Kernel**, **Pause / Resume**, and **Pin** controls with zero console windows.
 
 ### 5. Anti-Drop 7844 Proxy Relay & Zero Secrets in Git
-- Automatically detects active TUN adapters vs. local HTTP/SOCKS5 proxies (`WinInet`, env vars, or `bridge.local.json`), spins up a loopback TCP relay tunneling `region1/region2.v2.argotunnel.com:7844` over `HTTP CONNECT` / `SOCKS5`, and runs `cloudflared` windowlessly with `--protocol http2` and exponential-backoff reconnect.
+- `cloudflared` connects to Cloudflare edge nodes over UDP port `7844` by default and often ignores `HTTP_PROXY` on control channels. `gw-repl` automatically detects active TUN adapters vs. local HTTP/SOCKS5 proxies (`WinInet`, env vars, or `bridge.local.json`), spins up a loopback TCP relay tunneling `region1/region2.v2.argotunnel.com:7844` over `HTTP CONNECT` / `SOCKS5`, and runs `cloudflared` windowlessly with `--protocol http2` and exponential-backoff reconnect.
 - All tokens, OAuth credentials, and private domains live strictly in `.gitignore`-excluded local files (`bridge.local.json`, `drive_bus.local.json`, `cloudflared.local.yml`, `gw_repl_bridge.json`).
 
 ---
@@ -191,7 +193,7 @@ print(batch.to_text())
 
 ## File-Queue Protocol & Header Directives
 
-Write a `.py` file into `<root>/inbox/<task_id>.py` whose **last non-empty line** is exactly:
+Write a `.py` file into `<root>/inbox/<task_id>.py` whose **last non-empty line** is the EOF sentinel below (ensuring atomic submission so the poller never executes a half-written file):
 
 ```python
 # __GW_REPL_EOF__
@@ -270,7 +272,7 @@ gw-repl/
 ├── skills/gw-repl/
 │   └── SKILL.example.md       # Agent Skill template (init renders path-bound SKILL.md)
 ├── src/gw_repl/
-│   ├── ptc.py                 # MiniMax-style PTC primitives, batch_read/parallel, store/scripts, digest
+│   ├── ptc.py                 # Native PTC primitives, batch_read/parallel, store/scripts, digest
 │   ├── kernel.py              # Session kernel and primitive injection
 │   ├── kernel_proc.py         # Isolated kernel subprocess loop
 │   ├── supervisor.py          # Multi-session router, hard-timeout recovery, transport orchestration
