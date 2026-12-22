@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from gw_repl.jobs import JobManager
+from gw_repl.ptc import build_ptc_helpers, digest_output
 
 DEFAULT_MAX_INLINE_OUTPUT_CHARS = 24_000
 
@@ -47,21 +48,31 @@ class ReplKernel:
 
     def reset(self) -> str:
         self.namespace.clear()
+        job_tools = {
+            "sh": self.job_manager.sh,
+            "spawn": self.job_manager.spawn,
+            "send": self.job_manager.send,
+            "jobs": self.job_manager.jobs,
+            "tail": self.job_manager.tail,
+            "kill": self.job_manager.kill,
+            "cd": self._cd,
+            "cwd": os.getcwd,
+        }
+        ptc_helpers = build_ptc_helpers(
+            root_dir=self.root_dir,
+            session_name=self.session_name,
+            get_namespace=lambda: self.namespace,
+            extra_tools=job_tools,
+        )
         self.namespace.update(
             {
                 "__name__": "__gw_repl__",
                 "__builtins__": __builtins__,
                 "ROOT_DIR": self.root_dir,
                 "SESSION_NAME": self.session_name,
-                "sh": self.job_manager.sh,
-                "spawn": self.job_manager.spawn,
-                "send": self.job_manager.send,
-                "jobs": self.job_manager.jobs,
-                "tail": self.job_manager.tail,
-                "kill": self.job_manager.kill,
                 "reset": self.reset,
-                "cd": self._cd,
-                "cwd": os.getcwd,
+                **job_tools,
+                **ptc_helpers,
             }
         )
         self._builtin_keys = set(self.namespace.keys())
@@ -119,8 +130,6 @@ class ReplKernel:
         truncated = False
         full_log_path: str | None = None
         limit = self.max_inline_output_chars
-        head_keep = max(1000, int(limit * 0.42))
-        tail_keep = max(1000, int(limit * 0.42))
         total_len = len(stdout_text) + len(stderr_text) + len(result_repr or "")
         if total_len > limit:
             truncated = True
@@ -138,23 +147,11 @@ class ReplKernel:
             full_log_path = str(full_path)
 
             if len(stdout_text) > limit:
-                stdout_text = (
-                    stdout_text[:head_keep]
-                    + f"\n... [TRUNCATED {len(stdout_text) - head_keep - tail_keep} chars; full log: {full_log_path}] ...\n"
-                    + stdout_text[-tail_keep:]
-                )
+                stdout_text, _ = digest_output(stdout_text, max_chars=limit, full_log_path=full_log_path)
             if len(stderr_text) > limit:
-                stderr_text = (
-                    stderr_text[:head_keep]
-                    + f"\n... [TRUNCATED {len(stderr_text) - head_keep - tail_keep} chars; full log: {full_log_path}] ...\n"
-                    + stderr_text[-tail_keep:]
-                )
+                stderr_text, _ = digest_output(stderr_text, max_chars=limit, full_log_path=full_log_path)
             if result_repr and len(result_repr) > limit:
-                result_repr = (
-                    result_repr[:head_keep]
-                    + f"\n... [TRUNCATED; full log: {full_log_path}] ...\n"
-                    + result_repr[-tail_keep:]
-                )
+                result_repr, _ = digest_output(result_repr, max_chars=limit, full_log_path=full_log_path)
 
         return ExecOutcome(
             ok=ok,
