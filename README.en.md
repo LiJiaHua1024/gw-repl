@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white" alt="Windows" />
   <img src="https://img.shields.io/badge/core%20deps-zero%20(stdlib)-2ea44f" alt="Zero Core Dependencies" />
-  <img src="https://img.shields.io/badge/tests-34%20passed-brightgreen" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-36%20passed-brightgreen" alt="Tests" />
 </p>
 
 A persistent, multi-session local Python PTC (Programmatic Tool Calling) runtime and background task orchestrator, built for **Gemini Work** and compatible with other AI assistants or external agents that can access local folders, Google Drive, or HTTP.
@@ -73,6 +73,7 @@ In practice, once a session reads a local file or private data, taint-tracking p
   - **Tier 1 (Local Atomic File Queue)**: Performs only file reads/writes inside the authorized workspace (`inbox/*.py` → `outbox/*.out.txt`), bypassing shell-approval prompts with 0 popups and ~0.1–0.5s round-trips.
   - **Tier 2 (1P Google Drive Bus)**: When desktop tools are unavailable (mobile, web, or after context compaction), stays strictly within first-party Google Drive tools (`.gw-repl-bus/req_*.json` → `res_*.json`) with 0 popups.
   - **Tier 3 (Cloudflare Tunnel HTTPS `/rpc`)**: Intended for external agents, Linux servers, and custom scripts that are not gated by interactive confirmation prompts.
+- **Google Drive duplicate-name deduplication**: Because Google Drive keys items by `file_id` and allows multiple identically named files or folders in the same parent, `gw-repl` prevents split-brain reads via four safeguards: (1) detecting duplicate `.gw-repl-bus` folders on startup, migrating any pending requests to the canonical folder, and trashing duplicate folders; (2) upserting `heartbeat.json` and `res_<id>.json` in place (`PATCH` by `file_id`) while trashing any duplicate copies; (3) embedding `request_file_id` in every response envelope alongside unique per-request IDs; and (4) periodically trashing stale `res_*.json` files older than 24 hours.
 
 ---
 
@@ -274,7 +275,7 @@ gw-repl/
 │   ├── wait.py                # Synchronous waiter (single / --any / --all / --job)
 │   ├── skill_gen.py           # Path-bound SKILL.md generator
 │   ├── config.py / cli.py     # Configuration & CLI entrypoint
-└── tests/                     # 34 unit & integration tests (PTC, Drive Bus, Tunnel, sessions, PTY)
+└── tests/                     # 36 unit & integration tests (PTC, Drive Bus, Tunnel, sessions, PTY)
 ```
 
 ---

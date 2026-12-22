@@ -34,6 +34,8 @@ DEFAULT_POLL_ACTIVE_SEC = 0.4
 DEFAULT_POLL_IDLE_SEC = 1.5
 DEFAULT_ACTIVE_BURST_SEC = 15.0
 DEFAULT_HEARTBEAT_SEC = 30.0
+DEFAULT_CLEANUP_INTERVAL_SEC = 1800.0
+DEFAULT_RESPONSE_TTL_SEC = 86400.0
 MAX_DRIVE_RESPONSE_BYTES = 512 * 1024
 
 
@@ -218,28 +220,50 @@ class DriveRestClient:
     def ensure_bus_folder(self, folder_name: str = DEFAULT_BUS_FOLDER_NAME) -> str:
         with self._token_lock:
             cached = str(self._creds.get("bus_folder_id") or "").strip()
-        if cached:
-            # Verify folder still exists and is not trashed
-            try:
-                raw = self._request_raw(
-                    f"{DRIVE_API_BASE}/files/{urllib.parse.quote(cached)}?fields=id,trashed"
-                )
-                meta = json.loads(raw.decode("utf-8"))
-                if meta.get("id") and not meta.get("trashed"):
-                    return str(meta["id"])
-            except Exception:
-                pass
 
         escaped = folder_name.replace("'", "\\'")
         q = (
             f"name = '{escaped}' and mimeType = 'application/vnd.google-apps.folder' "
             "and trashed = false and 'me' in owners"
         )
-        qs = urllib.parse.urlencode({"q": q, "fields": "files(id,name)", "pageSize": 5})
+        qs = urllib.parse.urlencode(
+            {
+                "q": q,
+                "orderBy": "createdTime asc",
+                "fields": "files(id,name,createdTime)",
+                "pageSize": 50,
+            }
+        )
         raw = self._request_raw(f"{DRIVE_API_BASE}/files?{qs}")
         files = json.loads(raw.decode("utf-8")).get("files") or []
+
         if files:
-            folder_id = str(files[0]["id"])
+            file_ids = [str(f["id"]) for f in files if f.get("id")]
+            folder_id = cached if cached and cached in file_ids else file_ids[0]
+            # Deduplicate any extra identically named bus folders so Drive never splits traffic
+            for dup_id in file_ids:
+                if dup_id == folder_id:
+                    continue
+                try:
+                    for pending in self.list_pending_requests(dup_id):
+                        pid = str(pending.get("id") or "").strip()
+                        if not pid:
+                            continue
+                        move_qs = urllib.parse.urlencode(
+                            {"addParents": folder_id, "removeParents": dup_id, "fields": "id"}
+                        )
+                        self._request_raw(
+                            f"{DRIVE_API_BASE}/files/{urllib.parse.quote(pid)}?{move_qs}",
+                            method="PATCH",
+                            body=b"{}",
+                            content_type="application/json; charset=utf-8",
+                        )
+                except Exception:
+                    pass
+                try:
+                    self.trash_file(dup_id)
+                except Exception:
+                    pass
         else:
             meta_body = json.dumps(
                 {"name": folder_name, "mimeType": "application/vnd.google-apps.folder"}
@@ -259,6 +283,48 @@ class DriveRestClient:
             self._creds["bus_folder_id"] = folder_id
             self._save_creds_locked()
         return folder_id
+
+    def find_files_by_name(self, folder_id: str, filename: str) -> list[dict[str, Any]]:
+        escaped = filename.replace("'", "\\'")
+        q = f"'{folder_id}' in parents and name = '{escaped}' and trashed = false"
+        qs = urllib.parse.urlencode(
+            {
+                "q": q,
+                "orderBy": "modifiedTime desc",
+                "fields": "files(id,name,createdTime,modifiedTime)",
+                "pageSize": 50,
+            }
+        )
+        raw = self._request_raw(f"{DRIVE_API_BASE}/files?{qs}")
+        return list(json.loads(raw.decode("utf-8")).get("files") or [])
+
+    def cleanup_stale_responses(
+        self,
+        folder_id: str,
+        max_age_sec: float = DEFAULT_RESPONSE_TTL_SEC,
+    ) -> int:
+        cutoff = datetime.fromtimestamp(time.time() - max_age_sec, tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        q = (
+            f"'{folder_id}' in parents and name contains 'res_' "
+            f"and modifiedTime < '{cutoff}' and trashed = false"
+        )
+        qs = urllib.parse.urlencode({"q": q, "fields": "files(id,name)", "pageSize": 100})
+        raw = self._request_raw(f"{DRIVE_API_BASE}/files?{qs}")
+        files = json.loads(raw.decode("utf-8")).get("files") or []
+        trashed = 0
+        for item in files:
+            name = str(item.get("name") or "")
+            fid = str(item.get("id") or "")
+            if not (name.startswith("res_") and name.endswith(".json") and fid):
+                continue
+            try:
+                self.trash_file(fid)
+                trashed += 1
+            except Exception:
+                pass
+        return trashed
 
     def list_pending_requests(self, folder_id: str) -> list[dict[str, Any]]:
         q = f"'{folder_id}' in parents and name contains 'req_' and trashed = false"
@@ -359,6 +425,7 @@ class DriveBusManager:
         self._bus_folder_id: str = ""
         self._heartbeat_file_id: str = ""
         self._last_heartbeat_mono: float = 0.0
+        self._last_cleanup_mono: float = 0.0
         self._last_activity_mono: float = 0.0
         self._last_poll_at: str | None = None
         self._last_error: str | None = None
@@ -449,6 +516,46 @@ class DriveBusManager:
                 "last_error": self._last_error,
             }
 
+    def _upsert_unique_json(
+        self,
+        client: DriveBusClientProtocol,
+        folder_id: str,
+        filename: str,
+        payload: dict[str, Any],
+        cached_file_id: str | None = None,
+    ) -> str:
+        """Update an existing Drive file in place and trash any same-name duplicates."""
+        finder = getattr(client, "find_files_by_name", None)
+        matches: list[dict[str, Any]] = []
+        target_id = cached_file_id
+        if callable(finder):
+            try:
+                matches = list(finder(folder_id, filename) or [])
+            except Exception:
+                matches = []
+            match_ids = [str(m.get("id") or "").strip() for m in matches if m.get("id")]
+            if target_id and target_id not in match_ids:
+                target_id = None
+            if not target_id and match_ids:
+                target_id = match_ids[0]
+
+        try:
+            new_id = client.upload_json(folder_id, filename, payload, existing_file_id=target_id)
+        except Exception:
+            if target_id:
+                new_id = client.upload_json(folder_id, filename, payload, existing_file_id=None)
+            else:
+                raise
+
+        for m in matches:
+            dup_id = str(m.get("id") or "").strip()
+            if dup_id and dup_id != new_id:
+                try:
+                    client.trash_file(dup_id)
+                except Exception as exc:
+                    self.supervisor._log(f"WARN [drive-bus] failed to trash duplicate {filename} ({dup_id}): {exc}")
+        return new_id
+
     def _publish_heartbeat(self, client: DriveBusClientProtocol, folder_id: str, force: bool = False) -> None:
         now = time.monotonic()
         if not force and (now - self._last_heartbeat_mono) < self.config.drive_bus_heartbeat_sec:
@@ -465,18 +572,9 @@ class DriveBusManager:
             "active_jobs": sum(1 for j in (sup_snap.get("jobs") or []) if j.get("status") == "running"),
         }
         hb_id = self._heartbeat_file_id or None
-        try:
-            new_id = client.upload_json(folder_id, "heartbeat.json", hb_payload, existing_file_id=hb_id)
-            self._heartbeat_file_id = new_id
-            self._last_heartbeat_mono = now
-        except Exception:
-            # If cached heartbeat_file_id was deleted externally, retry once as fresh create
-            if hb_id:
-                new_id = client.upload_json(folder_id, "heartbeat.json", hb_payload, existing_file_id=None)
-                self._heartbeat_file_id = new_id
-                self._last_heartbeat_mono = now
-            else:
-                raise
+        new_id = self._upsert_unique_json(client, folder_id, "heartbeat.json", hb_payload, cached_file_id=hb_id)
+        self._heartbeat_file_id = new_id
+        self._last_heartbeat_mono = now
 
     def _handle_request_file(
         self,
@@ -500,12 +598,13 @@ class DriveBusManager:
 
             envelope: dict[str, Any] = {
                 "request_id": req_id,
+                "request_file_id": file_id,
                 "status_code": status_code,
                 "responded_at": _now_iso(),
                 **resp_payload,
             }
             envelope = compact_drive_response(envelope)
-            client.upload_json(folder_id, f"res_{req_id}.json", envelope, existing_file_id=None)
+            self._upsert_unique_json(client, folder_id, f"res_{req_id}.json", envelope, cached_file_id=None)
 
             try:
                 client.trash_file(file_id)
@@ -537,6 +636,14 @@ class DriveBusManager:
             self._publish_heartbeat(client, self._bus_folder_id, force=True)
 
         self._publish_heartbeat(client, self._bus_folder_id, force=False)
+        now_mono = time.monotonic()
+        cleaner = getattr(client, "cleanup_stale_responses", None)
+        if callable(cleaner) and (now_mono - self._last_cleanup_mono) >= DEFAULT_CLEANUP_INTERVAL_SEC:
+            self._last_cleanup_mono = now_mono
+            try:
+                cleaner(self._bus_folder_id)
+            except Exception:
+                pass
         pending = client.list_pending_requests(self._bus_folder_id)
         with self._lock:
             self._last_poll_at = _now_iso()

@@ -283,6 +283,14 @@ class FakeDriveClient:
             }
         return fid
 
+    def find_files_by_name(self, folder_id: str, filename: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {"id": f["id"], "name": f["name"]}
+                for f in reversed(list(self.files.values()))
+                if f["folder_id"] == folder_id and f["name"] == filename and not f["trashed"]
+            ]
+
     def trash_file(self, file_id: str) -> None:
         with self._lock:
             if file_id in self.files:
@@ -425,3 +433,94 @@ def test_drive_bus_end_to_end_exec_ptc_and_path_fence(tmp_path: Path) -> None:
     finally:
         sup.drive_bus.shutdown()
         sup.stop_all_sessions(kill_jobs=True)
+def test_drive_bus_deduplicates_heartbeat_and_responses(tmp_path: Path) -> None:
+    """Verify DriveBusManager collapses duplicate heartbeat.json and res_<id>.json files in place."""
+    fake = FakeDriveClient()
+    folder_id = fake.ensure_bus_folder(".gw-repl-bus")
+
+    hb1 = fake.upload_json(folder_id, "heartbeat.json", {"version": "old-1"})
+    hb2 = fake.upload_json(folder_id, "heartbeat.json", {"version": "old-2"})
+    hb3 = fake.upload_json(folder_id, "heartbeat.json", {"version": "old-3"})
+    res_old1 = fake.upload_json(folder_id, "res_dup_case.json", {"stale": 1})
+    res_old2 = fake.upload_json(folder_id, "res_dup_case.json", {"stale": 2})
+
+    req_fid = fake.put_request(
+        folder_id,
+        "dup_case",
+        {"op": "exec", "session": "dedup", "code": "print('dedup_ok')"},
+    )
+
+    import sys
+    cfg = ReplConfig(root_dir=tmp_path, python_exe=sys.executable, rpc_enabled=False, tunnel_enabled=False, drive_bus_enabled=False)
+    sup = ReplSupervisor(cfg)
+    try:
+        bus = DriveBusManager(sup, client_factory=lambda: fake)
+        dispatched = bus.poll_once()
+        assert dispatched == 1
+
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            snap = bus.snapshot()
+            if snap["processed_count"] >= 1 and snap["in_flight"] == 0:
+                break
+            time.sleep(0.05)
+
+        bus2 = DriveBusManager(sup, client_factory=lambda: fake)
+        bus2.poll_once()
+
+        live_hbs = fake.find_files_by_name(folder_id, "heartbeat.json")
+        assert len(live_hbs) == 1
+        assert live_hbs[0]["id"] in (hb1, hb2, hb3)
+
+        live_res = fake.find_files_by_name(folder_id, "res_dup_case.json")
+        assert len(live_res) == 1
+        assert live_res[0]["id"] in (res_old1, res_old2)
+        payload = fake.download_json(live_res[0]["id"])
+        assert payload["ok"] is True
+        assert payload["request_id"] == "dup_case"
+        assert payload["request_file_id"] == req_fid
+        assert fake.files[req_fid]["trashed"] is True
+    finally:
+        sup.stop_all_sessions() if hasattr(sup, "stop_all_sessions") else sup._stop_all_sessions() if hasattr(sup, "_stop_all_sessions") else sup.request_stop()
+
+
+def test_drive_rest_client_deduplicates_bus_folders(tmp_path: Path) -> None:
+    """Verify DriveRestClient keeps one canonical .gw-repl-bus folder, migrates pending reqs, and trashes duplicates."""
+    from gw_repl.drive_bus import DriveRestClient
+
+    cred_path = tmp_path / "drive_bus.local.json"
+    cred_path.write_text(
+        json.dumps({"client_id": "cid", "client_secret": "csec", "refresh_token": "rtok"}),
+        encoding="utf-8",
+    )
+    client = DriveRestClient(cred_path=cred_path)
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_request_raw(url: str, method: str = "GET", body: bytes | None = None, content_type: str | None = None) -> bytes:
+        calls.append((method, url))
+        if method == "GET" and "application%2Fvnd.google-apps.folder" in url:
+            return json.dumps(
+                {
+                    "files": [
+                        {"id": "folder_canonical", "name": ".gw-repl-bus", "createdTime": "2026-12-20T00:00:00Z"},
+                        {"id": "folder_dup", "name": ".gw-repl-bus", "createdTime": "2026-12-21T00:00:00Z"},
+                    ]
+                }
+            ).encode("utf-8")
+        if method == "GET" and "folder_dup" in url:
+            return json.dumps(
+                {"files": [{"id": "req_stray_1", "name": "req_stray_task.json"}]}
+            ).encode("utf-8")
+        if method == "PATCH":
+            return json.dumps({"id": "ok"}).encode("utf-8")
+        return b"{}"
+
+    client._request_raw = fake_request_raw  # type: ignore[method-assign]
+    chosen = client.ensure_bus_folder(".gw-repl-bus")
+    assert chosen == "folder_canonical"
+
+    assert any(m == "PATCH" and "req_stray_1" in u and "addParents=folder_canonical" in u for m, u in calls)
+    assert any(m == "PATCH" and "/files/folder_dup" in u for m, u in calls)
+    saved = json.loads(cred_path.read_text(encoding="utf-8"))
+    assert saved["bus_folder_id"] == "folder_canonical"

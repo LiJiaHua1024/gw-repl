@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white" alt="Windows" />
   <img src="https://img.shields.io/badge/core%20deps-zero%20(stdlib)-2ea44f" alt="Zero Core Dependencies" />
-  <img src="https://img.shields.io/badge/tests-34%20passed-brightgreen" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-36%20passed-brightgreen" alt="Tests" />
 </p>
 
 本地常驻的多会话 Python PTC（Programmatic Tool Calling）运行时与后台任务编排工具，最初面向 **Gemini Work** 设计，也兼容其他支持本地目录、Google Drive 或 HTTP 的 AI 助手与外部 Agent。
@@ -73,6 +73,7 @@ flowchart LR
   - **Tier 1（本地原子文件队列）**：仅在已授权目录内读写 `inbox/*.py` 与 `outbox/*.out.txt`，不经过终端审批流，0 弹窗，单次往返 ~0.1–0.5 秒。
   - **Tier 2（1P Google Drive 消息总线）**：桌面连接不可用（手机端、网页端或长对话上下文压缩）时，全程使用第一方 Google Drive 工具读写 `.gw-repl-bus/` 中的请求与响应 JSON，不触发外部调用审批，0 弹窗。
   - **Tier 3（Cloudflare Tunnel HTTPS `/rpc`）**：供不受交互式审批流限制的外部 Agent、Linux 服务器或脚本直接调用。
+- **Google Drive 同名文件/目录去重**：Google Drive 以 `file_id` 为唯一键，允许同目录存在多个同名文件或同名文件夹。`gw-repl` 通过四层机制避免读写错位：（1）启动时检测同名 `.gw-repl-bus` 目录，迁移残留请求到主目录并将多余副本移入回收站；（2）`heartbeat.json` 与 `res_<id>.json` 写入前按名称查重，复用已有 `file_id` 原地 `PATCH` 覆盖并清理多余同名副本；（3）响应 JSON 内嵌 `request_file_id` 与请求 `file_id` 一一对应，且单次请求使用唯一时间戳文件名；（4）后台定期清理超过 24 小时的历史 `res_*.json`。
 
 ---
 
@@ -274,7 +275,7 @@ gw-repl/
 │   ├── wait.py                # 同步等待器（single / --any / --all / --job）
 │   ├── skill_gen.py           # 路径绑定 SKILL.md 生成器
 │   ├── config.py / cli.py     # 配置加载与 CLI 入口
-└── tests/                     # 34 项单元与集成测试（PTC、Drive 总线、Tunnel、多会话、PTY）
+└── tests/                     # 36 项单元与集成测试（PTC、Drive 总线、Tunnel、多会话、PTY）
 ```
 
 ---
