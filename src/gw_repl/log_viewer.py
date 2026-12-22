@@ -27,8 +27,8 @@ TUNNEL_STATE_HEX: dict[str, str] = {
     "off": "#71717a",
 }
 
-DEFAULT_FLYOUT_WIDTH = 720
-DEFAULT_FLYOUT_HEIGHT = 460
+DEFAULT_FLYOUT_WIDTH = 780
+DEFAULT_FLYOUT_HEIGHT = 500
 AUTO_HIDE_DEBOUNCE_SEC = 0.35
 
 
@@ -79,6 +79,75 @@ def format_tunnel_banner(st: dict[str, Any], now_epoch: float | None = None) -> 
         parts.append(f"err: {err_short}")
 
     return (badge, color, "  •  ".join(parts), enabled)
+
+def format_transport_rows(st: dict[str, Any], now_epoch: float | None = None) -> dict[str, Any]:
+    """Return structured status strings/colors split across two compact UI rows (no overflow)."""
+    now = time.time() if now_epoch is None else now_epoch
+    tunnel = st.get("tunnel") if isinstance(st.get("tunnel"), dict) else {}
+    rpc = st.get("rpc") if isinstance(st.get("rpc"), dict) else {}
+    dbus = st.get("drive_bus") if isinstance(st.get("drive_bus"), dict) else {}
+
+    t_state = str(tunnel.get("state") or "off").lower()
+    t_enabled = bool(tunnel.get("enabled", False))
+    t_badge = f"● TUNNEL {t_state.upper()}"
+    t_color = TUNNEL_STATE_HEX.get(t_state, "#71717a")
+
+    t_parts: list[str] = []
+    pub = tunnel.get("rpc_url") or tunnel.get("public_url")
+    if pub:
+        t_parts.append(str(pub))
+    elif rpc.get("enabled") and rpc.get("listen_addr"):
+        t_parts.append(f"http://{rpc['listen_addr']}/rpc")
+    else:
+        t_parts.append("bridge off")
+
+    relay_mode = tunnel.get("relay_mode")
+    if relay_mode and relay_mode != "off":
+        t_parts.append(str(relay_mode))
+
+    if t_state == "error" and tunnel.get("last_error"):
+        t_parts.append(f"err: {str(tunnel['last_error'])[:48]}")
+
+    # Row 2: RPC + DriveBus independent badges
+    rpc_enabled = bool(rpc.get("enabled", False))
+    total_reqs = int(rpc.get("total_requests") or 0)
+    last_op = rpc.get("last_op")
+    last_code = rpc.get("last_status_code")
+    last_ep = rpc.get("last_request_epoch")
+    if not rpc_enabled:
+        rpc_text = "● RPC: off"
+        rpc_color = "#71717a"
+    elif total_reqs > 0 and last_op:
+        age_str = ""
+        if isinstance(last_ep, (int, float)) and last_ep > 0:
+            age_str = f" {max(0, int(now - float(last_ep)))}s ago"
+        rpc_text = f"● RPC #{total_reqs}: {last_code} {last_op}{age_str}"
+        rpc_color = "#22c55e" if str(last_code) == "200" else "#f59e0b"
+    else:
+        listen_addr = rpc.get("listen_addr") or "127.0.0.1"
+        rpc_text = f"● RPC: ready ({listen_addr})"
+        rpc_color = "#22c55e"
+
+    db_state = str(dbus.get("state") or "off").lower()
+    db_count = int(dbus.get("processed_count") or 0)
+    db_color = TUNNEL_STATE_HEX.get(db_state, "#71717a")
+    if db_state == "off":
+        db_text = "● DriveBus: off"
+    elif db_state == "error" and dbus.get("last_error"):
+        db_text = f"● DriveBus: err ({str(dbus['last_error'])[:36]})"
+    else:
+        db_text = f"● DriveBus: {db_state} (#{db_count})"
+
+    return {
+        "tunnel_badge": t_badge,
+        "tunnel_color": t_color,
+        "tunnel_detail": "  •  ".join(t_parts),
+        "tunnel_enabled": t_enabled,
+        "rpc_text": rpc_text,
+        "rpc_color": rpc_color,
+        "dbus_text": db_text,
+        "dbus_color": db_color,
+    }
 
 
 def discover_log_sources(root_dir: Path) -> list[tuple[str, Path | None]]:
@@ -259,27 +328,124 @@ class LogFlyoutApp:
             pass
         style.configure("Dark.TFrame", background="#18181b")
         style.configure("Dark.TLabel", background="#18181b", foreground="#e4e4e7", font=("Segoe UI", 9))
-        style.configure("Dark.TButton", background="#27272a", foreground="#f4f4f5", padding=(7, 2))
-        style.map("Dark.TButton", background=[("active", "#3f3f46")])
-        style.configure("Pinned.TButton", background="#2563eb", foreground="#ffffff", padding=(7, 2))
+        style.configure(
+            "Dark.TButton",
+            background="#27272a",
+            foreground="#f4f4f5",
+            bordercolor="#3f3f46",
+            lightcolor="#27272a",
+            darkcolor="#27272a",
+            focuscolor="#27272a",
+            relief="solid",
+            borderwidth=1,
+            padding=(8, 2),
+            font=("Segoe UI", 8),
+        )
+        style.map(
+            "Dark.TButton",
+            background=[("active", "#3f3f46"), ("pressed", "#52525b")],
+            bordercolor=[("active", "#52525b")],
+        )
+        style.configure(
+            "Compact.TButton",
+            background="#27272a",
+            foreground="#e4e4e7",
+            bordercolor="#3f3f46",
+            lightcolor="#27272a",
+            darkcolor="#27272a",
+            focuscolor="#27272a",
+            relief="solid",
+            borderwidth=1,
+            padding=(6, 1),
+            font=("Segoe UI", 8),
+        )
+        style.map(
+            "Compact.TButton",
+            background=[("active", "#3f3f46"), ("pressed", "#52525b")],
+            bordercolor=[("active", "#52525b")],
+        )
+        style.configure(
+            "Pinned.TButton",
+            background="#2563eb",
+            foreground="#ffffff",
+            bordercolor="#3b82f6",
+            lightcolor="#2563eb",
+            darkcolor="#2563eb",
+            focuscolor="#2563eb",
+            relief="solid",
+            borderwidth=1,
+            padding=(8, 2),
+            font=("Segoe UI", 8),
+        )
         style.map("Pinned.TButton", background=[("active", "#1d4ed8")])
-        style.configure("Dark.TCheckbutton", background="#18181b", foreground="#e4e4e7")
+        style.configure(
+            "Dark.TCheckbutton",
+            background="#18181b",
+            foreground="#e4e4e7",
+            indicatorbackground="#27272a",
+            indicatorforeground="#22c55e",
+            focuscolor="#18181b",
+            font=("Segoe UI", 8),
+        )
+        style.map(
+            "Dark.TCheckbutton",
+            background=[("active", "#18181b")],
+            indicatorbackground=[("selected", "#27272a"), ("active", "#3f3f46")],
+        )
+        style.configure(
+            "Dark.TCombobox",
+            fieldbackground="#27272a",
+            background="#27272a",
+            foreground="#f4f4f5",
+            arrowcolor="#d4d4d8",
+            bordercolor="#3f3f46",
+            lightcolor="#27272a",
+            darkcolor="#27272a",
+            selectbackground="#27272a",
+            selectforeground="#f4f4f5",
+            padding=(6, 2),
+            font=("Segoe UI", 9),
+        )
+        style.map(
+            "Dark.TCombobox",
+            fieldbackground=[("readonly", "#27272a"), ("active", "#3f3f46")],
+            foreground=[("readonly", "#f4f4f5")],
+            background=[("readonly", "#27272a"), ("active", "#3f3f46")],
+            arrowcolor=[("active", "#ffffff")],
+        )
+        style.configure(
+            "Dark.Vertical.TScrollbar",
+            troughcolor="#121215",
+            background="#3f3f46",
+            bordercolor="#121215",
+            lightcolor="#3f3f46",
+            darkcolor="#3f3f46",
+            arrowcolor="#a1a1aa",
+            gripcount=0,
+        )
+        style.map("Dark.Vertical.TScrollbar", background=[("active", "#52525b")])
+        style.configure(
+            "Dark.Horizontal.TScrollbar",
+            troughcolor="#121215",
+            background="#3f3f46",
+            bordercolor="#121215",
+            lightcolor="#3f3f46",
+            darkcolor="#3f3f46",
+            arrowcolor="#a1a1aa",
+            gripcount=0,
+        )
+        style.map("Dark.Horizontal.TScrollbar", background=[("active", "#52525b")])
+
+        win.option_add("*TCombobox*Listbox.background", "#1f1f23")
+        win.option_add("*TCombobox*Listbox.foreground", "#e4e4e7")
+        win.option_add("*TCombobox*Listbox.selectBackground", "#2563eb")
+        win.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
 
         container = tk.Frame(win, bg="#18181b")
         container.pack(fill=tk.BOTH, expand=True, padx=1 if flyout_mode else 0, pady=1 if flyout_mode else 0)
 
         header = tk.Frame(container, bg="#1f1f23", padx=10, pady=6)
         header.pack(fill=tk.X)
-
-        self.status_var = tk.StringVar(value="● loading...")
-        self.status_lbl = tk.Label(
-            header,
-            textvariable=self.status_var,
-            bg="#1f1f23",
-            fg="#22c55e",
-            font=("Segoe UI", 10, "bold"),
-        )
-        self.status_lbl.pack(side=tk.LEFT)
 
         self.pinned = tk.BooleanVar(value=False)
         if flyout_mode:
@@ -307,17 +473,55 @@ class LogFlyoutApp:
             )
             self.pin_btn.pack(side=tk.RIGHT, padx=(4, 0))
 
+        self.status_var = tk.StringVar(value="● loading...")
+        self.status_lbl = tk.Label(
+            header,
+            textvariable=self.status_var,
+            bg="#1f1f23",
+            fg="#22c55e",
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        )
+        self.status_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        if flyout_mode:
             for w in (header, self.status_lbl):
                 w.bind("<ButtonPress-1>", self._on_drag_start)
                 w.bind("<B1-Motion>", self._on_drag_move)
 
-        # v0.4.0 Cloudflare Tunnel & /rpc Bridge live status strip (independent of kernel restart)
-        tunnel_bar = tk.Frame(container, bg="#121215", padx=10, pady=4)
-        tunnel_bar.pack(fill=tk.X)
+        # Two-row transport status panel (pack right buttons BEFORE expanding labels to prevent clipping)
+        transport_panel = tk.Frame(container, bg="#121215", padx=10, pady=4)
+        transport_panel.pack(fill=tk.X)
+
+        tunnel_row = tk.Frame(transport_panel, bg="#121215")
+        tunnel_row.pack(fill=tk.X)
+
+        ttk.Button(
+            tunnel_row,
+            text="Reconnect",
+            command=lambda: _send_control(self.root_dir, "tunnel_reconnect"),
+            style="Compact.TButton",
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        self.tunnel_toggle_text = tk.StringVar(value="Tunnel On")
+        ttk.Button(
+            tunnel_row,
+            textvariable=self.tunnel_toggle_text,
+            command=lambda: _send_control(self.root_dir, "tunnel_toggle"),
+            style="Compact.TButton",
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        self.copy_url_text = tk.StringVar(value="Copy URL")
+        ttk.Button(
+            tunnel_row,
+            textvariable=self.copy_url_text,
+            command=self._copy_rpc_url,
+            style="Compact.TButton",
+        ).pack(side=tk.RIGHT, padx=(6, 0))
 
         self.tunnel_badge_var = tk.StringVar(value="● TUNNEL OFF")
         self.tunnel_badge_lbl = tk.Label(
-            tunnel_bar,
+            tunnel_row,
             textvariable=self.tunnel_badge_var,
             bg="#121215",
             fg="#71717a",
@@ -327,7 +531,7 @@ class LogFlyoutApp:
 
         self.tunnel_detail_var = tk.StringVar(value="bridge off")
         self.tunnel_detail_lbl = tk.Label(
-            tunnel_bar,
+            tunnel_row,
             textvariable=self.tunnel_detail_var,
             bg="#121215",
             fg="#a1a1aa",
@@ -336,49 +540,37 @@ class LogFlyoutApp:
         )
         self.tunnel_detail_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        ttk.Button(
-            tunnel_bar,
-            text="Reconnect",
-            command=lambda: _send_control(self.root_dir, "tunnel_reconnect"),
-            style="Dark.TButton",
-        ).pack(side=tk.RIGHT, padx=(4, 0))
+        # Row 2: RPC & 1P Google Drive Bus live indicators
+        bus_row = tk.Frame(transport_panel, bg="#121215")
+        bus_row.pack(fill=tk.X, pady=(3, 0))
 
-        self.tunnel_toggle_text = tk.StringVar(value="Tunnel On")
-        ttk.Button(
-            tunnel_bar,
-            textvariable=self.tunnel_toggle_text,
-            command=lambda: _send_control(self.root_dir, "tunnel_toggle"),
-            style="Dark.TButton",
-        ).pack(side=tk.RIGHT, padx=(4, 0))
+        self.rpc_status_var = tk.StringVar(value="● RPC: off")
+        self.rpc_status_lbl = tk.Label(
+            bus_row,
+            textvariable=self.rpc_status_var,
+            bg="#121215",
+            fg="#71717a",
+            font=("Consolas", 8),
+            anchor="w",
+        )
+        self.rpc_status_lbl.pack(side=tk.LEFT, padx=(0, 14))
 
-        ttk.Button(
-            tunnel_bar,
-            text="Copy URL",
-            command=self._copy_rpc_url,
-            style="Dark.TButton",
-        ).pack(side=tk.RIGHT, padx=(4, 0))
+        self.dbus_status_var = tk.StringVar(value="● DriveBus: off")
+        self.dbus_status_lbl = tk.Label(
+            bus_row,
+            textvariable=self.dbus_status_var,
+            bg="#121215",
+            fg="#71717a",
+            font=("Consolas", 8),
+            anchor="w",
+        )
+        self.dbus_status_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # Compact toolbar
+        tk.Frame(container, bg="#27272a", height=1).pack(fill=tk.X)
+
+        # Compact toolbar (pack right buttons FIRST so they never clip)
         toolbar = ttk.Frame(container, style="Dark.TFrame", padding=(10, 6))
         toolbar.pack(fill=tk.X)
-
-        self.source_var = tk.StringVar(value="Supervisor Live Log")
-        self.source_combo = ttk.Combobox(
-            toolbar,
-            textvariable=self.source_var,
-            state="readonly",
-            width=30,
-        )
-        self.source_combo.pack(side=tk.LEFT, padx=(0, 8))
-        self.source_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh(force=True))
-
-        self.auto_scroll = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            toolbar,
-            text="Auto-scroll",
-            variable=self.auto_scroll,
-            style="Dark.TCheckbutton",
-        ).pack(side=tk.LEFT, padx=(0, 8))
 
         self.pause_btn_text = tk.StringVar(value="Pause")
         ttk.Button(
@@ -394,30 +586,26 @@ class LogFlyoutApp:
             style="Dark.TButton",
         ).pack(side=tk.RIGHT, padx=(4, 0))
 
-        text_frame = ttk.Frame(container, style="Dark.TFrame", padding=(10, 0, 10, 6))
-        text_frame.pack(fill=tk.BOTH, expand=True)
-
-        self.text = tk.Text(
-            text_frame,
-            bg="#09090b",
-            fg="#e4e4e7",
-            insertbackground="#f4f4f5",
-            selectbackground="#3f3f46",
-            font=("Consolas", 10),
-            wrap=tk.NONE,
-            borderwidth=1,
-            relief=tk.FLAT,
-            padx=8,
-            pady=6,
+        self.source_var = tk.StringVar(value="Supervisor Live Log")
+        self.source_combo = ttk.Combobox(
+            toolbar,
+            textvariable=self.source_var,
+            state="readonly",
+            width=28,
+            style="Dark.TCombobox",
         )
-        y_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.text.yview)
-        x_scroll = ttk.Scrollbar(text_frame, orient=tk.HORIZONTAL, command=self.text.xview)
-        self.text.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set, state=tk.DISABLED)
+        self.source_combo.pack(side=tk.LEFT, padx=(0, 8))
+        self.source_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh(force=True))
 
-        y_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        x_scroll.pack(side=tk.BOTTOM, fill=tk.X)
-        self.text.pack(fill=tk.BOTH, expand=True)
+        self.auto_scroll = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            toolbar,
+            text="Auto-scroll",
+            variable=self.auto_scroll,
+            style="Dark.TCheckbutton",
+        ).pack(side=tk.LEFT, padx=(0, 8))
 
+        # Pack footer BEFORE expanding log area so footer is never pushed off-screen
         if flyout_mode:
             footer = tk.Label(
                 container,
@@ -427,15 +615,52 @@ class LogFlyoutApp:
                 font=("Segoe UI", 8),
                 anchor="w",
                 padx=10,
-                pady=3,
+                pady=4,
             )
-            footer.pack(fill=tk.X)
+            footer.pack(side=tk.BOTTOM, fill=tk.X)
 
             win.bind("<Escape>", lambda _e: self.hide())
             win.bind("<FocusOut>", self._on_focus_out)
             win.protocol("WM_DELETE_WINDOW", self.hide)
         else:
             win.bind("<Escape>", lambda _e: win.destroy())
+
+        text_frame = ttk.Frame(container, style="Dark.TFrame", padding=(10, 0, 10, 4))
+        text_frame.pack(fill=tk.BOTH, expand=True)
+
+        self.text = tk.Text(
+            text_frame,
+            bg="#09090b",
+            fg="#e4e4e7",
+            insertbackground="#f4f4f5",
+            selectbackground="#3f3f46",
+            font=("Consolas", 9),
+            wrap=tk.NONE,
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground="#27272a",
+            highlightcolor="#3f3f46",
+            relief=tk.FLAT,
+            padx=8,
+            pady=6,
+        )
+        y_scroll = ttk.Scrollbar(
+            text_frame,
+            orient=tk.VERTICAL,
+            command=self.text.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        x_scroll = ttk.Scrollbar(
+            text_frame,
+            orient=tk.HORIZONTAL,
+            command=self.text.xview,
+            style="Dark.Horizontal.TScrollbar",
+        )
+        self.text.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set, state=tk.DISABLED)
+
+        y_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        x_scroll.pack(side=tk.BOTTOM, fill=tk.X)
+        self.text.pack(fill=tk.BOTH, expand=True)
 
         win.after(25, self._drain_queue)
         if not flyout_mode:
@@ -460,6 +685,8 @@ class LogFlyoutApp:
         try:
             self.win.clipboard_clear()
             self.win.clipboard_append(self._current_rpc_url)
+            self.copy_url_text.set("Copied!")
+            self.win.after(1500, lambda: self.copy_url_text.set("Copy URL"))
         except Exception:
             pass
 
@@ -612,11 +839,15 @@ class LogFlyoutApp:
                 self.status_lbl.configure(fg=STATUS_HEX.get(status, "#a1a1aa"))
                 self.pause_btn_text.set("Resume" if st.get("paused") else "Pause")
 
-                badge, t_color, detail, t_enabled = format_tunnel_banner(st)
-                self.tunnel_badge_var.set(badge)
-                self.tunnel_badge_lbl.configure(fg=t_color)
-                self.tunnel_detail_var.set(detail)
-                self.tunnel_toggle_text.set("Tunnel Off" if t_enabled else "Tunnel On")
+                rows = format_transport_rows(st)
+                self.tunnel_badge_var.set(rows["tunnel_badge"])
+                self.tunnel_badge_lbl.configure(fg=rows["tunnel_color"])
+                self.tunnel_detail_var.set(rows["tunnel_detail"])
+                self.tunnel_toggle_text.set("Tunnel Off" if rows["tunnel_enabled"] else "Tunnel On")
+                self.rpc_status_var.set(rows["rpc_text"])
+                self.rpc_status_lbl.configure(fg=rows["rpc_color"])
+                self.dbus_status_var.set(rows["dbus_text"])
+                self.dbus_status_lbl.configure(fg=rows["dbus_color"])
                 tun_info = st.get("tunnel") if isinstance(st.get("tunnel"), dict) else {}
                 rpc_info = st.get("rpc") if isinstance(st.get("rpc"), dict) else {}
                 self._current_rpc_url = str(
@@ -630,6 +861,11 @@ class LogFlyoutApp:
             self.status_lbl.configure(fg="#ef4444")
             self.tunnel_badge_var.set("● TUNNEL OFF")
             self.tunnel_badge_lbl.configure(fg="#71717a")
+            self.tunnel_detail_var.set("bridge off")
+            self.rpc_status_var.set("● RPC: off")
+            self.rpc_status_lbl.configure(fg="#71717a")
+            self.dbus_status_var.set("● DriveBus: off")
+            self.dbus_status_lbl.configure(fg="#71717a")
 
         sources = discover_log_sources(self.root_dir)
         labels = [s[0] for s in sources]

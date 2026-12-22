@@ -67,3 +67,26 @@ def test_flyout_reopen_debounce_prevents_bounce() -> None:
     assert should_suppress_reopen(now_mono=10.2, last_auto_hide_mono=10.0, debounce_sec=0.35) is True
     assert should_suppress_reopen(now_mono=10.5, last_auto_hide_mono=10.0, debounce_sec=0.35) is False
     assert should_suppress_reopen(now_mono=10.1, last_auto_hide_mono=0.0, debounce_sec=0.35) is False
+def test_format_transport_rows_splits_tunnel_rpc_and_drive_bus() -> None:
+    from gw_repl.log_viewer import format_transport_rows
+
+    rows = format_transport_rows(
+        {
+            "tunnel": {
+                "enabled": True,
+                "state": "online",
+                "rpc_url": "https://example.test/rpc",
+                "relay_mode": "tun_direct",
+            },
+            "rpc": {"enabled": True, "listen_addr": "127.0.0.1:18790", "total_requests": 0},
+            "drive_bus": {"state": "online", "processed_count": 12},
+        }
+    )
+    assert rows["tunnel_badge"] == "● TUNNEL ONLINE"
+    assert rows["tunnel_color"] == "#22c55e"
+    assert "https://example.test/rpc" in rows["tunnel_detail"]
+    assert "tun_direct" in rows["tunnel_detail"]
+    assert "DriveBus" not in rows["tunnel_detail"]
+    assert rows["rpc_text"] == "● RPC: ready (127.0.0.1:18790)"
+    assert rows["dbus_text"] == "● DriveBus: online (#12)"
+    assert rows["dbus_color"] == "#22c55e"
