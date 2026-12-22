@@ -14,7 +14,7 @@
 
 > **A zero-popup, persistent, multi-session local Python Programmatic Tool Calling (PTC) runtime and background CLI/agent orchestrator for cloud AI assistants (such as Gemini Work).**
 
-`gw-repl` keeps an isolated cluster of persistent Python kernels running on your Windows PC and connects them to AI assistants over a **3-tier zero-popup transport** (local atomic file queue → **1P Google Drive API Message Bus** → anti-drop Cloudflare Tunnel HTTPS `/rpc`). It ships with MiniMax-style PTC codebase and concurrency primitives, line-aware head+tail output digestion, per-session `.venv` switching, hard-timeout auto-recovery, and a pre-warmed windowless Windows system tray flyout UI.
+`gw-repl` keeps an isolated cluster of persistent Python kernels running on your Windows PC and connects them to AI assistants over a **3-tier zero-popup transport** (local atomic file queue → **First-Party (1P) Google Drive API Message Bus** → anti-drop Cloudflare Tunnel HTTPS `/rpc`). It ships with MiniMax-style PTC codebase and concurrency primitives, line-aware head+tail output digestion, per-session `.venv` switching, hard-timeout auto-recovery, and a pre-warmed windowless Windows system tray flyout UI.
 
 ---
 
@@ -61,6 +61,25 @@ flowchart LR
 | **Tier 1** | Local atomic file queue (`inbox/` → `outbox/`) | Desktop client with folder connected (primary) | **0 popups** | ~0.1–0.5s | ~30 sec |
 | **Tier 2** | **1P Google Drive API Message Bus** (`.gw-repl-bus/`) | Mobile, web, compacted, or detached sessions | **0 popups** | ~3–5s | ~1 min |
 | **Tier 3** | **Cloudflare Named Tunnel HTTPS `/rpc`** | External agents, Linux servers, unattended scripts | None | ~0.2–0.8s | ~2 min |
+
+---
+
+## Design Rationale: Why File Queues & a 1P Drive Bus Instead of Direct Shell / RPC?
+
+Two common questions come up when people first inspect `gw-repl`: **What does "1P" mean, and why route tasks through files or Google Drive instead of calling local shell commands, MCP servers, or HTTP/RPC directly?**
+
+This design comes directly from real-world testing against cloud AI assistant security sandboxes:
+
+- **What is "1P" (First-Party)?**
+  In cloud AI assistants like Gemini Work, tools fall into two trust tiers: **First-Party (1P) native integrations** (such as the built-in Google Drive connector) and **external / third-party execution tools** (local shell execution, third-party MCP servers, or outbound HTTP/RPC calls).
+- **Why direct shell, MCP, and RPC trigger constant popups:**
+  Cloud AI assistants enforce data-exfiltration safeguards (taint tracking). **Once a session has read a local file or private data, subsequent calls to shell commands, third-party MCP servers, or outbound HTTP/RPC endpoints repeatedly trigger confirmation popups** to guard against unintended data egress.
+- **Why it is still slow even with Auto-Allow enabled:**
+  Every approval-gated tool call—even when paired with auto-approval—still pays the full round-trip of generating a confirmation card, rendering the UI prompt, waiting for approval dispatch, and resuming execution. Across a multi-step coding or debugging loop, that approval overhead dominates wall-clock time and breaks flow.
+- **Why File Queues + 1P Drive Bus win in practice:**
+  - **Tier 1 (Local Atomic File Queue)**: The assistant only performs plain file reads/writes inside the authorized workspace (`inbox/*.py` → `outbox/*.out.txt`), bypassing shell-approval gates completely with **0 popups** and **~0.1–0.5s** round-trip latency.
+  - **Tier 2 (1P Google Drive Bus)**: When the desktop client is detached (mobile, web, or after context compaction), the assistant stays strictly inside **first-party Google Drive tools** (`.gw-repl-bus/req_*.json` → `res_*.json`) with **0 popups**. Even though file-based polling adds a small transport hop compared to raw RPC, eliminating approval round-trips—and pairing it with **PTC** to collapse 10+ tool calls into 1 Python script—makes real-world end-to-end execution **faster, smoother, and genuinely unattended** than direct RPC/MCP behind approval prompts (even with auto-allow).
+  - **Tier 3 (Cloudflare Tunnel HTTPS `/rpc`)**: Provided for external agents, Linux servers, and custom scripts that are not gated by interactive confirmation prompts and want raw low-latency HTTP.
 
 ---
 
