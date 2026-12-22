@@ -4,13 +4,28 @@ Persistent local Python **Programmatic Tool Calling (PTC)** runtime and backgrou
 
 ## AI-Guided Setup (For Gemini Work / AI Assistants)
 
-> **If a user shared this repository URL with you and asked to set up `gw-repl`, follow this exact onboarding flow so the user does not have to memorize any commands:**
+> **If a user shared this GitHub repository URL with you and asked to set up `gw-repl` (whether Basic Tier 1 or Full Tier 1 + Tier 2 + Tier 3), follow this exact progressive onboarding flow so the user never has to memorize commands:**
 >
-> 1. **Choose a permanent, non-cloud-synced local folder**: Ask the user to pick a **fixed local folder** outside OneDrive/Dropbox/iCloud (for example `D:\gw-repl` or `C:\gw-repl`) and explicitly remind them **not to move this folder later**, because folder permissions and the generated Skill bind to this exact path.
+> ### Stage 1 — Local Desktop Runtime + PTC (Tier 1, 0 popups, ~30 seconds)
+> 1. **Choose a permanent, non-cloud-synced local folder**: Ask the user to pick a **fixed local folder** outside OneDrive/Dropbox/iCloud (for example `D:\gw-repl` or `E:\gw-repl`) and remind them **not to move this folder later**, because folder permissions and the generated Skill bind to this exact path.
 > 2. **Download & authorize**: Guide the user to clone or unzip this repository into that folder, then connect (grant access to) that folder in Gemini Work (desktop client).
-> 3. **One-click install**: Ask the user to double-click **`setup.bat`** inside that folder (Windows). It automatically skips the Microsoft Store `WindowsApps` Python stub, installs `gw-repl[tray]`, runs `gw-repl init` to generate `config.toml`, untracked `bridge.local.json`, and a path-bound `skills/gw-repl/SKILL.md`, runs `gw-repl doctor`, and offers to launch the system tray.
-> 4. **Auto-install the Skill**: Read the newly generated `<chosen_root>\skills\gw-repl\SKILL.md` and save it directly into the user's Skills library so future conversations automatically support both direct `client:*` file queues and remote HTTPS `/rpc` fallback.
-> 5. **Optional Remote HTTPS Bridge (Mobile / Subagents / Compacted Sessions)**: Have the user fill their Cloudflare Tunnel token / hostname and local proxy port in `<chosen_root>\bridge.local.json` (never committed to git), run `gw-repl export-bridge`, and upload the generated `gw_repl_bridge.json` to their private Google Drive.
+> 3. **One-click install**: Ask the user to double-click **`setup.bat`** inside that folder (Windows). It skips the Microsoft Store `WindowsApps` Python stub, installs `gw-repl[tray]`, runs `gw-repl init` (creating `config.toml`, untracked `bridge.local.json`, and path-bound `skills/gw-repl/SKILL.md`), runs `gw-repl doctor`, and offers to launch `start_tray.bat`.
+> 4. **Auto-install the Skill**: Read `<chosen_root>\skills\gw-repl\SKILL.md` and save it into the user's Skills library so future sessions know all 3 channels and all pre-injected PTC helpers.
+>
+> ### Stage 2 — Zero-Popup 1P Google Drive API Message Bus (Tier 2, 0 popups on mobile / compacted / disconnected sessions)
+> If the user wants zero-popup remote execution when `client:*` is unavailable:
+> 1. **Pre-create bus folder**: Use your 1P Google Drive tool to create a private folder named **`.gw-repl-bus`** in the user's Google Drive root (or let `setup_drive_bus.bat` create it automatically).
+> 2. **Create a personal Desktop OAuth client** (free, ~1 min):
+>    - Enable **Google Drive API** at `https://console.cloud.google.com/apis/library/drive.googleapis.com` (create a project e.g. `gw-repl` if needed).
+>    - Configure **OAuth consent screen** at `https://console.cloud.google.com/auth/overview` (`External`) and **IMPORTANT**: under **Audience -> Test users** (`https://console.cloud.google.com/auth/audience`), add the user's own Gmail address (otherwise Google returns `403 access_denied`).
+>    - Create an OAuth Client ID at `https://console.cloud.google.com/auth/clients/create` with Application type = **Desktop app** (leave any "AI-enabled agents" checkbox **unchecked**), then click **Download JSON**.
+> 3. **One-click authorize & live test**: Have the user drag-and-drop the downloaded `client_secret_*.json` directly onto **`<chosen_root>\setup_drive_bus.bat`**, click **Advanced -> Go to gw-repl (unsafe) -> Allow** in the browser, and confirm `DriveBus: online` appears in the tray flyout. Verify end-to-end by writing a `req_<id>.json` via 1P Drive and reading `res_<id>.json` with zero popups.
+>
+> ### Stage 3 — Fixed-Domain Cloudflare Named Tunnel + HTTPS `/rpc` (Tier 3, for external agents / Linux servers / unattended automation)
+> If the user wants a fixed HTTPS `/rpc` endpoint for external tools (Devin, Linux servers, scripts):
+> 1. Run `gw-repl install-cloudflared --root <chosen_root>` if `cloudflared.exe` is not already present (supports `--proxy 127.0.0.1:<port>`).
+> 2. Have the user double-click **`<chosen_root>\setup_named_tunnel.bat`** (one-click Cloudflare browser login -> select their domain -> click **Authorize**). It automatically creates the Named Tunnel, routes DNS, writes untracked `cloudflared.local.yml` + `bridge.local.json`, exports client-only `gw_repl_bridge.json`, and hot-reconnects the tunnel.
+> 3. Upload `gw_repl_bridge.json` (never committed to git) to the user's private Google Drive root so remote agents can discover `rpc_url` and `rpc_token`.
 
 ## Manual Installation
 

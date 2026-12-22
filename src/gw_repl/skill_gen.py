@@ -77,7 +77,9 @@ Additional local wait modes:
 
 ## MiniMax-Style PTC Helpers (Pre-injected in Every Kernel & under `tools.*`)
 
-Combine multi-step exploration, filtering, and surgical edits inside a single Python execution and print only distilled conclusions:
+**When to use PTC vs. native `client:*` tools**:
+- When `client:*` is active and you only need to read or edit 1–5 known files verbatim, use native `client:view_file` / `client:replace_file_content` directly (1 round-trip).
+- Use a single PTC Python script for multi-hop search/filtering across many files, AST analysis, bulk edits + immediate test runs, log digestion, or any remote Tier 2 Drive Bus / Tier 3 `/rpc` execution.
 
 - **Codebase & File Primitives**:
   - `tree(path=".", max_depth=3, max_entries=200)` - Compact directory tree skipping `.git`, `node_modules`, `__pycache__`, `.venv`.
