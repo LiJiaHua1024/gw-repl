@@ -18,26 +18,31 @@ def render_skill_markdown(
 
     return f"""---
 name: gw-repl
-description: Execute local Python REPL code, run test suites, or orchestrate background CLI jobs and coding agents on the user's PC through the persistent {root_str} multi-session runtime (via local client:* file queue or remote HTTPS /rpc bridge). Use whenever the user asks to use gw-repl, run local tests or commands via the REPL runtime, inspect or manage gw-repl background jobs, or execute stateful local Python tasks.
+description: Execute local Python PTC scripts, run test suites, or orchestrate background CLI jobs and coding agents on the user's PC through the persistent {root_str} multi-session runtime (zero-popup local client:* queue, zero-popup 1P Google Drive API bus, or HTTPS /rpc bridge). Use whenever the user asks to use gw-repl, run local tests or commands via the REPL runtime, inspect or manage gw-repl background jobs, or execute stateful local Python tasks.
 ---
 
 # gw-repl
 
-Use the persistent local Python REPL runtime at `{root_str}` to execute stateful Python code across isolated parallel sessions, run shell commands, and manage long-running background jobs or CLI agents.
+Use the persistent local Python REPL & Programmatic Tool Calling (PTC) runtime at `{root_str}` to explore codebases, run stateful Python scripts across isolated parallel sessions, and orchestrate long-running background jobs or CLI agents while keeping raw logs out of chat context.
 
-## Channel Selection
+## 3-Tier Zero-Popup Channel Selection
 
-1. **Direct Local File Queue (`client:*` available)**:
-   - Use when desktop `client:*` file and command tools are active in the current session.
-2. **Remote `/rpc` Bridge (`client:*` unavailable — mobile, subagents, or compacted sessions)**:
-   - Load `system:drive-find` via `lookup_skills`, locate the user's `gw_repl_bridge.json` in Google Drive, read the configured `rpc_url` and `rpc_token`, and send JSON `POST` requests to `/rpc` with `Authorization: Bearer <rpc_token>` (plus optional `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers if configured) and the standard `Google-Agent` `User-Agent` header.
-   - Supported JSON `POST /rpc` payloads:
-     - Status snapshot: `{{"op": "status"}}`
+1. **Tier 1 — Direct Local File Queue (`client:*` available, 0 popups, fastest)**:
+   - Use whenever desktop `client:*` file tools are active in the current session.
+2. **Tier 2 — 1P Google Drive API Message Bus (`client:*` unavailable, 0 popups)**:
+   - Preferred zero-popup fallback when `client:*` is unavailable (mobile, compacted sessions, or disconnected desktop). Uses only 1P Google Drive tools (`system:drive-find` + `system:drive-organize`) — never invokes cloud bash.
+   - Locate the private `.gw-repl-bus` folder in Google Drive (`title = '.gw-repl-bus' and mimeType = 'application/vnd.google-apps.folder'`). Optionally read `heartbeat.json` inside it to confirm the local PC is online.
+   - Submit a request by creating `req_<task_id>.json` inside `.gw-repl-bus` with `mime_type="application/json"` containing any `/rpc` payload (`status`, `exec`, `wait`, `fs_read`, `fs_write`, `fs_list`, `control`).
+   - Read the response by searching for `title = 'res_<task_id>.json' and parentId = '<bus_folder_id>'` and reading its content.
+3. **Tier 3 — Remote HTTPS `/rpc` Bridge (External agents / Linux servers / unattended automation)**:
+   - Load `system:drive-find`, read `gw_repl_bridge.json` from Google Drive for `rpc_url` and `rpc_token`, and `POST /rpc` with `Authorization: Bearer <rpc_token>` (plus optional Cloudflare Access headers) and the `Google-Agent` `User-Agent`.
+   - Supported JSON payloads (shared by Tier 2 Drive Bus and Tier 3 `/rpc`):
+     - Status: `{{"op": "status"}}`
      - Single or multi-session execution: `{{"op": "exec", "session": "default", "code": "...", "wait": true, "wait_timeout_sec": 45}}` or batch `{{"op": "exec", "tasks": [{{"session": "s1", "code": "..."}}, {{"session": "s2", "code": "..."}}], "wait": true, "wait_mode": "all", "wait_timeout_sec": 45}}`
-     - Continuation / job wait (single call clamped to `<= 45s`; re-issue `op: "wait"` with `pending_tasks` whenever `status` is `"TIMEOUT_STILL_RUNNING"`): `{{"op": "wait", "task_ids": ["..."], "mode": "all", "timeout_sec": 45}}` or `{{"op": "wait", "job_id": "<id>", "match": "READY|PASSED", "until_output": true, "timeout_sec": 45}}`
-     - Scoped file operations (restricted to `allowed_roots`): `{{"op": "fs_read", "path": "...", "offset": 0, "max_bytes": 524288}}`, `{{"op": "fs_write", "path": "...", "content": "..."}}`, and `{{"op": "fs_list", "path": "."}}`
+     - Continuation / job wait (clamped `<= 45s`; re-issue `op: "wait"` with `pending_tasks` if `TIMEOUT_STILL_RUNNING`): `{{"op": "wait", "task_ids": ["..."], "mode": "all", "timeout_sec": 45}}` or `{{"op": "wait", "job_id": "<id>", "match": "READY|PASSED", "until_output": true, "timeout_sec": 45}}`
+     - Scoped file ops (restricted to `allowed_roots`): `{{"op": "fs_read", "path": "...", "offset": 0, "max_bytes": 524288}}`, `{{"op": "fs_write", "path": "...", "content": "..."}}`, `{{"op": "fs_list", "path": "."}}`
 
-## Local File-Queue Workflow (`client:*`)
+## Local File-Queue Workflow (Tier 1)
 
 1. Check worker liveness by reading `{root_str}\\state.json`. Confirm `heartbeat_epoch` is recent (within ~12 seconds) and `status` is not `stopped`. If missing or stale, ask the user to start `gw-repl tray` (or `start_tray.bat`).
 2. Pick a unique `task_id` using `YYYYMMDD_HHMMSS_<short_slug>` (never reuse).
@@ -50,9 +55,9 @@ Use the persistent local Python REPL runtime at `{root_str}` to execute stateful
 Optional header directives at the top of the file:
 - `# gw-repl: session=<name>` - Route to an isolated parallel session kernel (independent variables, `cwd`, `.venv`, and background jobs).
 - `# gw-repl: timeout=120` - Override per-task hard timeout in seconds.
-- `# gw-repl: python=C:\\path\\to\\project\\.venv\\Scripts\\python.exe` - Switch that session's isolated kernel subprocess to a project virtual environment.
+- `# gw-repl: python=C:\\path\\to\\project\\.venv\\Scripts\\python.exe` - Switch that session's kernel subprocess to a project virtual environment.
 
-4. Wait synchronously using local `gw-repl wait` via `client:run_command` (`WaitMsBeforeAsync=10000`). Avoid `sleep` polling loops:
+4. Wait synchronously using local `gw-repl wait` via `client:run_command` (`WaitMsBeforeAsync=10000`):
 
 ```powershell
 {wait_cmd}
@@ -70,13 +75,24 @@ Additional local wait modes:
 - `2` (`STATUS: TIMEOUT_STILL_RUNNING`): Still executing; call `gw-repl wait` again.
 - `3` (`STATUS: WORKER_OFFLINE`): Ask the user to launch `gw-repl tray`.
 
-## Pre-injected REPL Helpers
+## MiniMax-Style PTC Helpers (Pre-injected in Every Kernel & under `tools.*`)
 
-- `sh(cmd, cwd=None, timeout=60)` - Run a short synchronous shell command (`< 25s`) and return `ShResult(code, stdout, stderr, elapsed)`.
-- `spawn(name, cmd, cwd=None, pty=False)` - Launch a long-running command, test suite, or interactive CLI agent (`pty=True`) in the background, streaming to `{root_str}\\logs\\<job_id>.log`.
-- `send(job_id, text)` - Send stdin / interactive input (include `\\n` to submit) to a running job.
-- `jobs()` / `tail(job_id, lines=50, since_last=False)` / `kill(job_id)` - Inspect jobs, read incremental logs, or terminate process tree.
-- `cd(path)` / `cwd()` / `reset()` - Manage session working directory or clear user variables while keeping jobs alive.
+Combine multi-step exploration, filtering, and surgical edits inside a single Python execution and print only distilled conclusions:
+
+- **Codebase & File Primitives**:
+  - `tree(path=".", max_depth=3, max_entries=200)` - Compact directory tree skipping `.git`, `node_modules`, `__pycache__`, `.venv`.
+  - `find(pattern="*", path=".", max_results=200)` - Glob file finder relative to `path`.
+  - `grep(pattern, path=".", glob=None, max_matches=100, context=0)` - Fast regex search (uses `rg` when available, pure-Python fallback) returning `GrepMatch(path, line, text)`.
+  - `outline(path)` - Structural skeleton (Python AST classes/defs with `Lstart-Lend`, JS/TS/Rust/Go/C-like symbols, or Markdown headings).
+  - `read(path, start=1, end=None, max_lines=200)` - Numbered bounded line-span reader with pagination hints.
+  - `edit(path, old, new, replace_all=False, dry_run=False)` - Atomic unique-match surgical edit returning a unified diff preview.
+  - `write(path, content)` / `digest(text, max_chars=4000)` - Atomic UTF-8 write and line-aware head+tail output compression.
+- **Session Store (`ptcStore`)**:
+  - `store(key, value, persist=False)` / `load(key, default=None)` / `store_keys()` / `store_del(key)` / `store_clear()` - Keep heavy intermediate datasets out of chat context (optional JSON disk persistence across restarts).
+- **Reusable Scripts (`ptcScripts`)**:
+  - `save_script(name, code, desc="")` / `run_script(name, **kwargs)` / `list_scripts()` / `read_script(name)` / `del_script(name)` - Persist syntax-checked workflows under `{root_str}\\scripts\\`.
+- **Shell & Background Jobs**:
+  - `sh(cmd, cwd=None, timeout=60)` / `spawn(name, cmd, cwd=None, pty=False)` / `send(job_id, text)` / `jobs()` / `tail(job_id, lines=50, since_last=False)` / `kill(job_id)` / `cd(path)` / `cwd()` / `reset()`.
 """
 
 

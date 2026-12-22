@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gw-repl"
-version = "0.4.0"
-description = "Persistent local Python REPL runtime and background job orchestrator with proxy-relayed Cloudflare Tunnel and HTTPS /rpc bridge."
+version = "0.5.0"
+description = "Persistent local Python REPL runtime with MiniMax-style PTC tools, zero-popup 1P Google Drive API bus, and proxy-relayed Cloudflare Tunnel /rpc bridge."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

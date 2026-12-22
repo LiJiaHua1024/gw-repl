@@ -1,6 +1,6 @@
 # gw-repl
 
-Persistent local Python REPL runtime and background CLI/agent orchestrator driven by an atomic file queue (`inbox/` -> `running/` -> `outbox/` + `done/`), with multi-session parallel isolated kernel subprocesses, hard-timeout auto-recovery, per-project virtual environment switching, rich synchronous wait primitives (`--any`, `--all`, `--job`, `--match`), a pre-warmed Windows system tray flyout UI, and a built-in **proxy-relayed Cloudflare Tunnel + HTTPS `/rpc` remote bridge** (v0.4.0).
+Persistent local Python **Programmatic Tool Calling (PTC)** runtime and background CLI/agent orchestrator driven by a **3-tier zero-popup transport** (local atomic file queue -> **1P Google Drive API Message Bus** -> proxy-relayed Cloudflare Tunnel HTTPS `/rpc`), with multi-session parallel isolated kernel subprocesses, MiniMax-style codebase/store/script primitives, line-aware head+tail output digestion, hard-timeout auto-recovery, per-project `.venv` switching, and a pre-warmed Windows system tray flyout UI (v0.5.0).
 
 ## AI-Guided Setup (For Gemini Work / AI Assistants)
 
@@ -39,11 +39,26 @@ gw-repl tray --root D:\gw-repl
 gw-repl start --root D:\gw-repl
 ```
 
-## Remote HTTPS `/rpc` Bridge & Anti-Drop 7844 Proxy Relay (v0.4.0)
+## MiniMax-Style PTC Runtime & Zero-Popup 1P Google Drive Bus (v0.5.0)
+
+- **Native Python PTC Harness (`tools.*` + top-level helpers)**: Every isolated kernel pre-injects structured codebase & filesystem primitives (`tree`, `find`, `grep` with `rg` + pure-Python fallback, AST/regex `outline`, bounded numbered `read`, atomic unique-match `edit` with unified diff, atomic `write`, and `digest`), a session-persistent key-value store (`store`/`load` with optional JSON disk persistence in `.ptc_store/`), and a reusable saved script library (`save_script`/`run_script` under `scripts/`). Large outputs use line-aware head+tail digestion with exact omitted line/char stats and actionable `read(...)` hints.
+- **Zero-Popup 1P Google Drive API Message Bus (Tier 2 Fallback)**: When desktop `client:*` is unavailable (mobile, compacted sessions, or disconnected), AI assistants stay strictly inside 1P Google Drive tools (`.gw-repl-bus/req_<id>.json` -> `res_<id>.json`, zero confirmation popups) while `gw-repl` runs a pure-stdlib Drive REST v3 adaptive poller (`0.4s` burst / `1.5s` idle) sharing the exact same `allowed_roots` fencing and multi-session dispatcher as `/rpc`.
+
+```powershell
+# One-click Desktop OAuth2 setup for the 1P Google Drive API Message Bus
+gw-repl setup-drive-bus --root D:\gw-repl --client-secret-file path\to\oauth_desktop.json
+
+# Control Drive Bus live without restarting Python kernels
+gw-repl drive-bus status --root D:\gw-repl
+gw-repl drive-bus start --root D:\gw-repl
+gw-repl drive-bus stop --root D:\gw-repl
+```
+
+## Remote HTTPS `/rpc` Bridge & Anti-Drop 7844 Proxy Relay (v0.4.0 / Tier 3)
 
 - **Anti-Drop Cloudflare Tunnel Transport**: On Windows without a global TUN adapter, `cloudflared` defaults to UDP `7844` QUIC and ignores `HTTP_PROXY` on edge control channels. `gw-repl` auto-detects active TUN interfaces vs. local HTTP/SOCKS5 proxies (`WinInet`, env vars, or `proxy_url` in `bridge.local.json`), spins up a loopback TCP relay tunneling `region1.v2.argotunnel.com:7844` and `region2.v2.argotunnel.com:7844` via `HTTP CONNECT` / `SOCKS5`, and launches `cloudflared` windowlessly (`--protocol http2 --edge 127.0.0.1:<port> --no-autoupdate`) with exponential-backoff reconnect.
 - **High-Concurrency Loopback `/rpc` Server**: Listens strictly on `127.0.0.1:<rpc_port>`, enforces constant-time Bearer token comparison (plus optional Cloudflare Access Service Token headers) and canonical `realpath` `allowed_roots` directory fencing, supports multi-session batch execution and synchronous waits clamped to `<= 45s` (`TIMEOUT_STILL_RUNNING` continuation or NDJSON heartbeat streaming) to prevent Cloudflare HTTP `524` timeouts.
-- **Zero Secrets in Git**: All tokens and domains live strictly in untracked `bridge.local.json` and client-only `gw_repl_bridge.json` (for private Google Drive sync).
+- **Zero Secrets in Git**: All tokens, OAuth credentials, and private domains live strictly in untracked `bridge.local.json`, `drive_bus.local.json`, and client-only `gw_repl_bridge.json`.
 
 ```powershell
 # Download official cloudflared binary into <root>\bin\cloudflared.exe
@@ -78,13 +93,12 @@ gw-repl export-bridge --root D:\gw-repl
    gw-repl wait --job <job_id> --until-output --root <root> --timeout 30
    ```
 
-## Pre-injected REPL Helpers
+## Pre-injected PTC & REPL Helpers (Top-level & `tools.*`)
 
-- `sh(cmd, cwd=None, timeout=60)` — run a short synchronous shell command (`ShResult`).
-- `spawn(name, cmd, cwd=None, pty=False)` — launch a non-blocking background job or interactive CLI agent (`pty=True` uses `pywinpty` on Windows) streaming output to `logs/<job_id>.log`.
-- `send(job_id, text)` — send stdin/interactive input to a running background job.
-- `jobs()` / `tail(job_id, lines=50, since_last=False)` / `kill(job_id)` — inspect status, read full or incremental logs, terminate process tree.
-- `cd(path)` / `cwd()` / `reset()` — manage working directory and clear user variables in the current session.
+- **Codebase & File Primitives**: `tree(path, max_depth=3)`, `find(pattern, path)`, `grep(pattern, path, glob, context)`, `outline(path)`, `read(path, start=1, end=None)`, `edit(path, old, new, replace_all=False, dry_run=False)`, `write(path, content)`, `digest(text, max_chars=4000)`.
+- **Session Store (`ptcStore`)**: `store(key, value, persist=False)`, `load(key, default=None)`, `store_keys()`, `store_del(key)`, `store_clear()`.
+- **Reusable Scripts (`ptcScripts`)**: `save_script(name, code, desc='')`, `run_script(name, **kwargs)`, `list_scripts()`, `read_script(name)`, `del_script(name)`.
+- **Shell & Background Jobs**: `sh(cmd, cwd=None, timeout=60)`, `spawn(name, cmd, cwd=None, pty=False)`, `send(job_id, text)`, `jobs()`, `tail(job_id, lines=50, since_last=False)`, `kill(job_id)`, `cd(path)`, `cwd()`, `reset()`.
 
 ## Control Commands
 

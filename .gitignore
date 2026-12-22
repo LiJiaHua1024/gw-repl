@@ -10,8 +10,11 @@ control.json
 config.toml
 bridge.local.json
 gw_repl_bridge.json
+drive_bus.local.json
 cloudflared.local.yml
 *.secret.json
+.ptc_store/
+scripts/
 skills/gw-repl/SKILL.md
 
 # Python build & caches
