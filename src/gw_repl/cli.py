@@ -20,6 +20,7 @@ from gw_repl.config import (
     resolve_root,
     write_default_config,
 )
+from gw_repl.drive_bus import is_drive_bus_configured, load_drive_bus_local_config, setup_drive_bus_oauth
 from gw_repl.log_viewer import launch_log_viewer
 from gw_repl.proxy_relay import resolve_proxy_decision
 from gw_repl.skill_gen import write_skill_file
@@ -127,6 +128,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  7844 transport: error ({exc})")
 
     print(f"  allowed_roots : {[str(p) for p in cfg.effective_allowed_roots]}")
+    db_local = load_drive_bus_local_config(cfg.drive_bus_local_path)
+    print(
+        f"  drive bus cfg : {cfg.drive_bus_local_path.exists()} "
+        f"(enabled={cfg.drive_bus_enabled}, oauth_ok={is_drive_bus_configured(db_local)}, "
+        f"folder={cfg.drive_bus_folder_name})"
+    )
+    print(f"  ptc ripgrep   : {shutil.which('rg') or 'pure-python fallback'}")
 
     state_path = cfg.state_path
     if state_path.exists():
@@ -150,6 +158,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 f"  cf tunnel     : {tun.get('state', 'off')} "
                 f"(url={tun.get('rpc_url') or 'none'}, relay={tun.get('relay_mode')}, "
                 f"conns={tun.get('registered_connections', 0)}, reconnects={tun.get('reconnect_count', 0)})"
+            )
+        dbus = data.get("drive_bus") if isinstance(data.get("drive_bus"), dict) else {}
+        if dbus:
+            print(
+                f"  drive bus     : {dbus.get('state', 'off')} "
+                f"(folder={dbus.get('bus_folder_name')}, processed={dbus.get('processed_count', 0)}, "
+                f"errors={dbus.get('error_count', 0)})"
             )
     else:
         print("  worker state  : offline (no state.json)")
@@ -229,6 +244,40 @@ def _cmd_setup_named_tunnel(args: argparse.Namespace) -> int:
     print(f"  bridge  : {res['bridge_export']}")
     if (root / 'state.json').exists():
         _send_control(root, 'tunnel_reconnect')
+    return 0
+
+
+def _cmd_drive_bus(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    action = args.action
+    if action == "status":
+        state_path = root / "state.json"
+        if not state_path.exists():
+            print(f"OFFLINE (no state.json at {root})")
+            return 1
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        print(json.dumps(data.get("drive_bus") or {}, indent=2, ensure_ascii=False))
+        return 0
+    return _send_control(root, f"drive_bus_{action}")
+
+
+def _cmd_setup_drive_bus(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    cfg = load_config(cli_root=root)
+    secret_file = Path(args.client_secret_file).expanduser().resolve() if args.client_secret_file else None
+    res = setup_drive_bus_oauth(
+        cred_path=cfg.drive_bus_local_path,
+        client_id=args.client_id,
+        client_secret=args.client_secret,
+        client_secret_file=secret_file,
+        bus_folder_name=args.folder,
+        proxy_url=args.proxy or cfg.proxy_url,
+        open_browser=not args.no_browser,
+    )
+    print(f"Configured 1P Google Drive Bus at: {res['cred_path']}")
+    print(f"  folder    : {res['bus_folder_name']} (id={res['bus_folder_id']})")
+    if (root / "state.json").exists():
+        _send_control(root, "drive_bus_start")
     return 0
 
 
@@ -327,11 +376,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_named.add_argument("--hostname", default=None, help="Optional explicit full hostname")
     p_named.set_defaults(func=_cmd_setup_named_tunnel)
 
+    p_dbus = sub.add_parser("drive-bus", help="Control 1P Google Drive API Message Bus independently")
+    p_dbus.add_argument("action", choices=("start", "stop", "toggle", "status"))
+    p_dbus.add_argument("--root", default=None, help="Workspace root directory")
+    p_dbus.set_defaults(func=_cmd_drive_bus)
+
+    p_setup_dbus = sub.add_parser(
+        "setup-drive-bus",
+        help="One-click OAuth2 setup for the zero-popup 1P Google Drive API Message Bus",
+    )
+    p_setup_dbus.add_argument("--root", default=None, help="Workspace root directory")
+    p_setup_dbus.add_argument("--client-secret-file", default=None, help="Path to Google Desktop OAuth JSON file")
+    p_setup_dbus.add_argument("--client-id", default=None, help="Google OAuth Desktop Client ID")
+    p_setup_dbus.add_argument("--client-secret", default=None, help="Google OAuth Desktop Client Secret")
+    p_setup_dbus.add_argument("--folder", default=".gw-repl-bus", help="Private Google Drive bus folder name")
+    p_setup_dbus.add_argument("--proxy", default=None, help="Optional local proxy URL (e.g. 127.0.0.1:7897)")
+    p_setup_dbus.add_argument("--no-browser", action="store_true", help="Print OAuth URL without opening browser")
+    p_setup_dbus.set_defaults(func=_cmd_setup_drive_bus)
+
     p_status = sub.add_parser("status", help="Show current state.json snapshot")
     p_status.add_argument("--root", default=None, help="Workspace root directory")
     p_status.set_defaults(func=_cmd_status)
 
-    p_doctor = sub.add_parser("doctor", help="Diagnose Python path, optional deps, /rpc bridge, and Cloudflare tunnel")
+    p_doctor = sub.add_parser("doctor", help="Diagnose Python path, PTC tools, Drive Bus, /rpc bridge, and Cloudflare tunnel")
     p_doctor.add_argument("--root", default=None, help="Workspace root directory")
     p_doctor.set_defaults(func=_cmd_doctor)
 

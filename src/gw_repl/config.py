@@ -74,6 +74,13 @@ class ReplConfig:
     tunnel_backoff_base_sec: float = 1.0
     tunnel_backoff_max_sec: float = 30.0
 
+    # v0.5.0 Zero-popup 1P Google Drive API Message Bus settings
+    drive_bus_enabled: bool = False
+    drive_bus_folder_name: str = ".gw-repl-bus"
+    drive_bus_poll_active_sec: float = 0.4
+    drive_bus_poll_idle_sec: float = 1.5
+    drive_bus_heartbeat_sec: float = 30.0
+
     @property
     def inbox_dir(self) -> Path:
         return self.root_dir / "inbox"
@@ -117,6 +124,10 @@ class ReplConfig:
     @property
     def bridge_export_path(self) -> Path:
         return self.root_dir / "gw_repl_bridge.json"
+
+    @property
+    def drive_bus_local_path(self) -> Path:
+        return self.root_dir / "drive_bus.local.json"
 
     @property
     def tunnel_log_path(self) -> Path:
@@ -320,6 +331,24 @@ def load_config(
             local_data = json.loads(bridge_local.read_text(encoding="utf-8"))
             if isinstance(local_data, dict):
                 _apply_bridge_dict(cfg, local_data)
+        except Exception:
+            pass
+
+    drive_bus_local = root / "drive_bus.local.json"
+    if drive_bus_local.exists():
+        try:
+            db_data = json.loads(drive_bus_local.read_text(encoding="utf-8"))
+            if isinstance(db_data, dict):
+                if "enabled" in db_data:
+                    cfg.drive_bus_enabled = bool(db_data["enabled"])
+                if db_data.get("bus_folder_name"):
+                    cfg.drive_bus_folder_name = str(db_data["bus_folder_name"]).strip()
+                if db_data.get("poll_active_sec") is not None:
+                    cfg.drive_bus_poll_active_sec = max(0.1, float(db_data["poll_active_sec"]))
+                if db_data.get("poll_idle_sec") is not None:
+                    cfg.drive_bus_poll_idle_sec = max(cfg.drive_bus_poll_active_sec, float(db_data["poll_idle_sec"]))
+                if db_data.get("heartbeat_interval_sec") is not None:
+                    cfg.drive_bus_heartbeat_sec = max(5.0, float(db_data["heartbeat_interval_sec"]))
         except Exception:
             pass
 

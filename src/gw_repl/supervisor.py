@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from gw_repl.config import ReplConfig, load_config
+from gw_repl.drive_bus import DriveBusManager
 from gw_repl.kernel import ExecOutcome
 from gw_repl.rpc_server import RpcBridgeServer
 from gw_repl.tunnel import CloudflaredTunnelManager
@@ -451,6 +452,10 @@ class ReplSupervisor:
             get_rpc_port=lambda: self.rpc_server.port,
             on_change=lambda: self.write_state(force=True),
         )
+        self.drive_bus = DriveBusManager(
+            self,
+            on_change=lambda: self.write_state(force=True),
+        )
         self._get_or_create_session("default")
 
     @property
@@ -539,6 +544,26 @@ class ReplSupervisor:
             return False
         self.start_tunnel()
         return True
+
+    def start_drive_bus(self) -> None:
+        self._log("Starting 1P Google Drive Bus daemon...")
+        self.drive_bus.start()
+        self.write_state(force=True)
+
+    def stop_drive_bus(self) -> None:
+        self._log("Stopping 1P Google Drive Bus daemon...")
+        self.drive_bus.stop()
+        self.write_state(force=True)
+
+    def toggle_drive_bus(self) -> bool:
+        if self.drive_bus.is_wanted():
+            self.stop_drive_bus()
+            return False
+        self.start_drive_bus()
+        return True
+
+    def get_drive_bus_snapshot(self) -> dict[str, Any]:
+        return self.drive_bus.snapshot()
 
     def get_tunnel_snapshot(self) -> dict[str, Any]:
         return self.tunnel_manager.snapshot()
@@ -649,6 +674,7 @@ class ReplSupervisor:
                 "sessions": sessions_map,
                 "rpc": self.rpc_server.snapshot(),
                 "tunnel": self.tunnel_manager.snapshot(),
+                "drive_bus": self.drive_bus.snapshot(),
             }
             _atomic_write_text(
                 self.config.state_path,
@@ -691,6 +717,12 @@ class ReplSupervisor:
             self.reconnect_tunnel()
         elif cmd == "tunnel_toggle":
             self.toggle_tunnel()
+        elif cmd == "drive_bus_start":
+            self.start_drive_bus()
+        elif cmd == "drive_bus_stop":
+            self.stop_drive_bus()
+        elif cmd == "drive_bus_toggle":
+            self.toggle_drive_bus()
 
     def reclaim_idle_sessions(self, max_idle_sec: float | None = None) -> list[str]:
         limit = self.config.idle_session_timeout_sec if max_idle_sec is None else max_idle_sec
@@ -810,6 +842,11 @@ class ReplSupervisor:
                 self.start_tunnel()
             except Exception as exc:
                 self._log(f"ERROR starting Cloudflare tunnel: {exc}")
+        if not once and self.config.drive_bus_enabled:
+            try:
+                self.start_drive_bus()
+            except Exception as exc:
+                self._log(f"ERROR starting Drive Bus: {exc}")
         self.write_state(force=True)
         try:
             while not self._stop_event.is_set():
@@ -837,6 +874,7 @@ class ReplSupervisor:
         except KeyboardInterrupt:
             self._log("gw-repl supervisor interrupted.")
         finally:
+            self.drive_bus.shutdown()
             self.tunnel_manager.shutdown()
             self.rpc_server.stop()
             self.stop_all_sessions(kill_jobs=True)

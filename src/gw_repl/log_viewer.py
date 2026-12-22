@@ -69,6 +69,11 @@ def format_tunnel_banner(st: dict[str, Any], now_epoch: float | None = None) -> 
     elif rpc.get("enabled"):
         parts.append("RPC: ready")
 
+    dbus = st.get("drive_bus") if isinstance(st.get("drive_bus"), dict) else {}
+    db_state = str(dbus.get("state") or "off").lower()
+    if db_state != "off":
+        parts.append(f"DriveBus: {db_state} (#{int(dbus.get('processed_count') or 0)})")
+
     if t_state == "error" and tunnel.get("last_error"):
         err_short = str(tunnel["last_error"])[:60]
         parts.append(f"err: {err_short}")

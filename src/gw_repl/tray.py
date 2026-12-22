@@ -154,6 +154,15 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
         relay = tsnap.get("relay_mode") or "off"
         return f"Tunnel: {st} ({relay}) - {url}"[:96]
 
+    def _drive_bus_info_label(_item: Any) -> str:
+        dsnap = supervisor.get_drive_bus_snapshot()
+        st = dsnap.get("state", "off")
+        cnt = dsnap.get("processed_count", 0)
+        return f"Drive Bus: {st} (processed: {cnt})"[:96]
+
+    def _drive_bus_toggle_label(_item: Any) -> str:
+        return "Stop 1P Drive Bus" if supervisor.drive_bus.is_wanted() else "Start 1P Drive Bus"
+
     def _tunnel_toggle_label(_item: Any) -> str:
         return "Stop Cloudflare Tunnel" if supervisor.tunnel_manager.is_wanted() else "Start Cloudflare Tunnel"
 
@@ -162,6 +171,9 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
 
     def _toggle_pause(_ic: Any, _item: Any) -> None:
         supervisor.toggle_pause()
+
+    def _toggle_drive_bus(_ic: Any, _item: Any) -> None:
+        supervisor.toggle_drive_bus()
 
     def _toggle_tunnel(_ic: Any, _item: Any) -> None:
         supervisor.toggle_tunnel()
@@ -187,9 +199,11 @@ def run_tray(root: str | Path | None = None, python_exe: str | None = None) -> i
     menu = pystray.Menu(
         pystray.MenuItem("Toggle Live Logs", _view_logs, default=True),
         pystray.MenuItem(_status_label, None, enabled=False),
+        pystray.MenuItem(_drive_bus_info_label, None, enabled=False),
         pystray.MenuItem(_tunnel_info_label, None, enabled=False),
         pystray.MenuItem(f"Root: {cfg.root_dir}", None, enabled=False),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem(_drive_bus_toggle_label, _toggle_drive_bus),
         pystray.MenuItem(_tunnel_toggle_label, _toggle_tunnel),
         pystray.MenuItem("Reconnect Cloudflare Tunnel", _reconnect_tunnel),
         pystray.Menu.SEPARATOR,

@@ -338,33 +338,17 @@ class RpcBridgeServer:
 
                 op = str(req.get("op") or req.get("method") or "").strip().lower()
                 try:
-                    if op in ("status", "ping"):
-                        self._send_json(200, bridge._op_status(), op_name=op)
-                    elif op in ("exec", "submit"):
-                        if req.get("stream"):
-                            bridge._handle_streaming_exec_or_wait(self, req, is_exec=True)
-                        else:
-                            res = bridge._op_exec(req)
-                            self._send_json(200, res, op_name=op)
-                    elif op == "wait":
-                        if req.get("stream"):
-                            bridge._handle_streaming_exec_or_wait(self, req, is_exec=False)
-                        else:
-                            res = bridge._op_wait(req)
-                            self._send_json(200, res, op_name=op)
-                    elif op == "fs_list":
-                        self._send_json(200, bridge._op_fs_list(req), op_name=op)
-                    elif op == "fs_read":
-                        if req.get("stream_raw"):
-                            bridge._handle_raw_stream_read(self, req)
-                        else:
-                            self._send_json(200, bridge._op_fs_read(req), op_name=op)
-                    elif op == "fs_write":
-                        self._send_json(200, bridge._op_fs_write(req), op_name=op)
-                    elif op == "control":
-                        self._send_json(200, bridge._op_control(req), op_name=op)
-                    else:
-                        self._send_json(400, {"ok": False, "error": f"unknown_op: {op}"}, op_name=op or "unknown")
+                    if op in ("exec", "submit") and req.get("stream"):
+                        bridge._handle_streaming_exec_or_wait(self, req, is_exec=True)
+                        return
+                    if op == "wait" and req.get("stream"):
+                        bridge._handle_streaming_exec_or_wait(self, req, is_exec=False)
+                        return
+                    if op == "fs_read" and req.get("stream_raw"):
+                        bridge._handle_raw_stream_read(self, req)
+                        return
+                    code, payload = bridge.dispatch_payload(req)
+                    self._send_json(code, payload, op_name=op or "unknown")
                 except PathFenceError as exc:
                     self._send_json(
                         403,
@@ -433,6 +417,36 @@ class RpcBridgeServer:
                 "last_status_code": self.last_status_code,
             }
 
+    def dispatch_payload(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Transport-agnostic JSON request dispatcher shared by HTTP /rpc and 1P Google Drive Bus."""
+        if not isinstance(req, dict):
+            return 400, {"ok": False, "error": "bad_request", "detail": "Request payload must be a JSON object."}
+        op = str(req.get("op") or req.get("method") or "").strip().lower()
+        try:
+            if op in ("status", "ping"):
+                return 200, self._op_status()
+            if op in ("exec", "submit"):
+                return 200, self._op_exec(req)
+            if op == "wait":
+                return 200, self._op_wait(req)
+            if op == "fs_list":
+                return 200, self._op_fs_list(req)
+            if op == "fs_read":
+                return 200, self._op_fs_read(req)
+            if op == "fs_write":
+                return 200, self._op_fs_write(req)
+            if op == "control":
+                return 200, self._op_control(req)
+            return 400, {"ok": False, "error": f"unknown_op: {op}"}
+        except PathFenceError as exc:
+            return 403, {"ok": False, "error": "path_outside_allowed_roots", "detail": str(exc)}
+        except FileNotFoundError as exc:
+            return 404, {"ok": False, "error": "file_not_found", "detail": str(exc)}
+        except ValueError as exc:
+            return 400, {"ok": False, "error": "bad_request", "detail": str(exc)}
+        except Exception as exc:
+            return 500, {"ok": False, "error": "internal_error", "detail": str(exc)}
+
     def _op_status(self) -> dict[str, Any]:
         sup_snap = self.supervisor.get_snapshot()
         if not sup_snap:
@@ -444,6 +458,7 @@ class RpcBridgeServer:
             "worker": sup_snap,
             "rpc": self.snapshot(),
             "tunnel": self.supervisor.get_tunnel_snapshot(),
+            "drive_bus": self.supervisor.get_drive_bus_snapshot(),
         }
 
     def _allocate_task_id(self, requested_id: str | None, session: str | None = None) -> str:
@@ -944,6 +959,12 @@ class RpcBridgeServer:
             self.supervisor.start_tunnel()
         elif action == "tunnel_stop":
             self.supervisor.stop_tunnel()
+        elif action == "drive_bus_start":
+            self.supervisor.start_drive_bus()
+        elif action == "drive_bus_stop":
+            self.supervisor.stop_drive_bus()
+        elif action == "drive_bus_toggle":
+            self.supervisor.toggle_drive_bus()
         else:
             raise ValueError(f"Unsupported control action: {action}")
         return {"ok": True, "action": action}
