@@ -87,6 +87,8 @@ Additional local wait modes:
   - `grep(pattern, path=".", glob=None, max_matches=100, context=0)` - Fast regex search (uses `rg` when available, pure-Python fallback) returning `GrepMatch(path, line, text)`.
   - `outline(path)` - Structural skeleton (Python AST classes/defs with `Lstart-Lend`, JS/TS/Rust/Go/C-like symbols, or Markdown headings).
   - `read(path, start=1, end=None, max_lines=200)` - Numbered bounded line-span reader with pagination hints.
+  - `batch_read(paths, max_lines=120, max_workers=8, max_total_chars=20000, base_dir=None)` - Concurrent multi-file reader with per-file error capture and total output budgeting.
+  - `parallel(fn, items, max_workers=8, return_exceptions=False)` - Order-preserving thread-pool mapper for concurrent local I/O or analysis.
   - `edit(path, old, new, replace_all=False, dry_run=False)` - Atomic unique-match surgical edit returning a unified diff preview.
   - `write(path, content)` / `digest(text, max_chars=4000)` - Atomic UTF-8 write and line-aware head+tail output compression.
 - **Session Store (`ptcStore`)**:

@@ -18,10 +18,12 @@ from gw_repl.kernel import ReplKernel
 from gw_repl.log_viewer import format_tunnel_banner
 from gw_repl.ptc import (
     digest_output,
+    ptc_batch_read,
     ptc_edit,
     ptc_find,
     ptc_grep,
     ptc_outline,
+    ptc_parallel,
     ptc_read,
     ptc_tree,
     ptc_write,
@@ -99,6 +101,50 @@ def test_ptc_tree_find_grep_outline_read_edit_write(tmp_path: Path) -> None:
 
     all_rep = ptc_edit(py_file, "return", "return  # ok", replace_all=True)
     assert all_rep.replacements == 2
+
+
+def test_ptc_parallel_and_batch_read(tmp_path: Path) -> None:
+    # parallel preserves order and supports return_exceptions=True
+    nums = list(range(12))
+    sq = ptc_parallel(lambda n: n * n, nums, max_workers=4)
+    assert sq == [n * n for n in nums]
+
+    def _maybe_fail(x: int) -> int:
+        if x == 3:
+            raise ValueError("boom")
+        return x + 1
+
+    mixed = ptc_parallel(_maybe_fail, [1, 2, 3, 4], max_workers=3, return_exceptions=True)
+    assert mixed[0] == 2 and mixed[1] == 3 and isinstance(mixed[2], ValueError) and mixed[3] == 5
+
+    # batch_read reads concurrently, captures missing file errors, and enforces max_total_chars
+    for i in range(4):
+        ptc_write(tmp_path / f"f{i}.txt", "\n".join(f"f{i}-line-{j}" for j in range(25)) + "\n")
+    res = ptc_batch_read(
+        ["f0.txt", "f1.txt", "missing.txt", "f2.txt", "f3.txt"],
+        base_dir=tmp_path,
+        max_lines=10,
+        max_workers=4,
+        max_total_chars=650,
+    )
+    assert len(res) == 4
+    assert "missing.txt" in res.errors
+    assert res.truncated is True
+    rendered = str(res)
+    assert "f0-line-0" in rendered
+    assert "omitted by max_total_chars" in rendered
+    assert "=== READ ERRORS ===" in rendered
+
+    # ReplKernel exposes both top-level and tools.* facades cleanly
+    k = ReplKernel(root_dir=tmp_path, session_name="par_test")
+    out = k.execute(
+        "assert hasattr(tools, 'batch_read') and hasattr(tools, 'parallel')\n"
+        "r = batch_read(find('*.txt', r'" + str(tmp_path) + "'), base_dir=r'" + str(tmp_path) + "', max_lines=5)\n"
+        "(len(r), parallel(lambda x: x * 3, [1, 2, 3]))\n",
+        task_id="t_par",
+    )
+    assert out.ok is True
+    assert out.result_repr == "(4, [3, 6, 9])"
 
 
 def test_digest_output_line_aware_head_and_tail() -> None:

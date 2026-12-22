@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import fnmatch
 import json
@@ -13,7 +14,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Iterator
 
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
     {
@@ -544,6 +545,121 @@ def ptc_read(
     )
 
 
+@dataclass
+class BatchReadResult:
+    items: list[ReadResult]
+    errors: dict[str, str] = field(default_factory=dict)
+    max_total_chars: int = 20_000
+    truncated: bool = False
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __iter__(self) -> Iterator[ReadResult]:
+        return iter(self.items)
+
+    def __getitem__(self, idx: int) -> ReadResult:
+        return self.items[idx]
+
+    def __str__(self) -> str:
+        parts: list[str] = []
+        used = 0
+        omitted = 0
+        for item in self.items:
+            block = str(item)
+            if parts and (used + len(block) + 2) > self.max_total_chars:
+                omitted += 1
+                continue
+            if not parts and len(block) > self.max_total_chars:
+                block, _ = digest_output(block, max_chars=self.max_total_chars)
+            parts.append(block)
+            used += len(block) + 2
+        if omitted > 0:
+            parts.append(
+                f"... [{omitted} more file(s) omitted by max_total_chars={self.max_total_chars}; "
+                "filter paths or inspect result.items[i] directly]"
+            )
+        if self.errors:
+            err_lines = [f"! {p}: {msg}" for p, msg in self.errors.items()]
+            parts.append("=== READ ERRORS ===\n" + "\n".join(err_lines))
+        return "\n\n".join(parts)
+
+    def __repr__(self) -> str:
+        return str(self)
+
+
+def ptc_parallel(
+    fn: Callable[[Any], Any],
+    items: Iterable[Any],
+    max_workers: int = 8,
+    return_exceptions: bool = False,
+) -> list[Any]:
+    """Run fn(item) concurrently in a thread pool while strictly preserving input order."""
+    seq = list(items)
+    if not seq:
+        return []
+    workers = max(1, min(int(max_workers), len(seq)))
+
+    def _runner(item: Any) -> Any:
+        if not return_exceptions:
+            return fn(item)
+        try:
+            return fn(item)
+        except Exception as exc:
+            return exc
+
+    if workers == 1:
+        return [_runner(x) for x in seq]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_runner, seq))
+
+
+def ptc_batch_read(
+    paths: Iterable[str | Path],
+    start: int = 1,
+    end: int | None = None,
+    max_lines: int = 120,
+    numbered: bool = True,
+    max_workers: int = 8,
+    max_total_chars: int = 20_000,
+    base_dir: str | Path | None = None,
+) -> BatchReadResult:
+    """Concurrently read multiple files with bounded spans and total output budgeting."""
+    base = Path(base_dir).expanduser().resolve() if base_dir is not None else None
+    raw_paths = list(paths)
+
+    def _resolve_one(p: str | Path) -> Path:
+        cp = Path(p)
+        if base is not None and not cp.is_absolute():
+            return base / cp
+        return cp
+
+    def _read_one(p: str | Path) -> tuple[str, ReadResult | Exception]:
+        resolved = _resolve_one(p)
+        try:
+            return str(p), ptc_read(resolved, start=start, end=end, max_lines=max_lines, numbered=numbered)
+        except Exception as exc:
+            return str(p), exc
+
+    outcomes = ptc_parallel(_read_one, raw_paths, max_workers=max_workers, return_exceptions=False)
+    items: list[ReadResult] = []
+    errors: dict[str, str] = {}
+    total_chars = 0
+    for label, res in outcomes:
+        if isinstance(res, Exception):
+            errors[label] = str(res)
+        else:
+            items.append(res)
+            total_chars += len(str(res)) + 2
+    budget = max(500, int(max_total_chars))
+    return BatchReadResult(
+        items=items,
+        errors=errors,
+        max_total_chars=budget,
+        truncated=total_chars > budget,
+    )
+
+
 def ptc_edit(
     path: str | Path,
     old: str,
@@ -817,6 +933,8 @@ class PtcToolsNamespace:
         self.grep = ptc_grep
         self.outline = ptc_outline
         self.read = ptc_read
+        self.batch_read = ptc_batch_read
+        self.parallel = ptc_parallel
         self.edit = ptc_edit
         self.write = ptc_write
         self.digest = digest_output
@@ -856,6 +974,8 @@ def build_ptc_helpers(
         "grep": ptc_grep,
         "outline": ptc_outline,
         "read": ptc_read,
+        "batch_read": ptc_batch_read,
+        "parallel": ptc_parallel,
         "edit": ptc_edit,
         "write": ptc_write,
         "digest": digest_output,

@@ -110,7 +110,7 @@ gw-repl export-bridge --root D:\gw-repl
 
 ## Pre-injected PTC & REPL Helpers (Top-level & `tools.*`)
 
-- **Codebase & File Primitives**: `tree(path, max_depth=3)`, `find(pattern, path)`, `grep(pattern, path, glob, context)`, `outline(path)`, `read(path, start=1, end=None)`, `edit(path, old, new, replace_all=False, dry_run=False)`, `write(path, content)`, `digest(text, max_chars=4000)`.
+- **Codebase & File Primitives**: `tree(path, max_depth=3)`, `find(pattern, path)`, `grep(pattern, path, glob, context)`, `outline(path)`, `read(path, start=1, end=None)`, `batch_read(paths, max_lines=120, max_workers=8, max_total_chars=20000)`, `parallel(fn, items, max_workers=8, return_exceptions=False)`, `edit(path, old, new, replace_all=False, dry_run=False)`, `write(path, content)`, `digest(text, max_chars=4000)`.
 - **Session Store (`ptcStore`)**: `store(key, value, persist=False)`, `load(key, default=None)`, `store_keys()`, `store_del(key)`, `store_clear()`.
 - **Reusable Scripts (`ptcScripts`)**: `save_script(name, code, desc='')`, `run_script(name, **kwargs)`, `list_scripts()`, `read_script(name)`, `del_script(name)`.
 - **Shell & Background Jobs**: `sh(cmd, cwd=None, timeout=60)`, `spawn(name, cmd, cwd=None, pty=False)`, `send(job_id, text)`, `jobs()`, `tail(job_id, lines=50, since_last=False)`, `kill(job_id)`, `cd(path)`, `cwd()`, `reset()`.
